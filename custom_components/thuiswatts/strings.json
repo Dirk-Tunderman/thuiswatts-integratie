@@ -18,7 +18,8 @@
       "oauth_timeout": "Thuiswatts did not answer in time. Try again.",
       "oauth_unauthorized": "Thuiswatts refused the login.",
       "oauth_implementation_unavailable": "The Thuiswatts login is not available right now.",
-      "user_rejected_authorize": "Login cancelled: {error}"
+      "user_rejected_authorize": "Login cancelled: {error}",
+      "relinked": "Linked with Thuiswatts again."
     },
     "create_entry": {
       "default": "Linked with Thuiswatts."

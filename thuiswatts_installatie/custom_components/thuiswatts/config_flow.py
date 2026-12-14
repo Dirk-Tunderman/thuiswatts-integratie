@@ -58,12 +58,18 @@ class ThuiswattsFlowHandler(
             return self.async_abort(reason="oauth_error")
         title = f"Thuiswatts · {token.get('huis') or 'huis'}"
 
-        await self.async_set_unique_id(house_id)
+        existing = await self.async_set_unique_id(house_id)
         if self.source == SOURCE_REAUTH:
             # Logging in again must be for the same house.
             self._abort_if_unique_id_mismatch(reason="wrong_house")
             return self.async_update_reload_and_abort(
                 self._get_reauth_entry(), title=title, data=data
             )
-        self._abort_if_unique_id_configured()
+        if existing is not None:
+            # Koppel on a house that is already linked: the app's "Opnieuw
+            # koppelen" after the server refused the old login (DIR-2069-D).
+            # Renew the login and restart; the reload ends a waiting reauth.
+            return self.async_update_reload_and_abort(
+                existing, title=title, data=data, reason="relinked"
+            )
         return self.async_create_entry(title=title, data=data)

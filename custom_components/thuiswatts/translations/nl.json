@@ -18,7 +18,8 @@
       "oauth_timeout": "Thuiswatts gaf niet op tijd antwoord. Probeer het opnieuw.",
       "oauth_unauthorized": "Thuiswatts weigerde het inloggen.",
       "oauth_implementation_unavailable": "Inloggen met Thuiswatts kan nu niet.",
-      "user_rejected_authorize": "Inloggen afgebroken: {error}"
+      "user_rejected_authorize": "Inloggen afgebroken: {error}",
+      "relinked": "Opnieuw gekoppeld met Thuiswatts."
     },
     "create_entry": {
       "default": "Gekoppeld met Thuiswatts."
