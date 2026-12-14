@@ -9,7 +9,9 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 import logging
+import re
 from typing import Any
+from urllib.parse import urlsplit
 
 try:  # Home Assistant 2026 validates config with probatio, older versions with voluptuous.
     import probatio as vol
@@ -19,7 +21,11 @@ except ImportError:  # pragma: no cover
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.const import Platform
 from homeassistant.core import HomeAssistant, callback
-from homeassistant.helpers import config_entry_oauth2_flow, config_validation as cv
+from homeassistant.helpers import config_entry_oauth2_flow, config_validation as cv, http
+from homeassistant.helpers.config_entry_oauth2_flow import (
+    AUTH_CALLBACK_PATH,
+    HEADER_FRONTEND_BASE,
+)
 from homeassistant.helpers.typing import ConfigType
 from homeassistant.loader import async_get_integration
 
@@ -45,6 +51,14 @@ CONFIG_SCHEMA = vol.Schema(
 )
 
 DATA_SERVER = f"{DOMAIN}_server"
+
+# An address in the house: the same rule as the Thuiswatts server's check of the way back.
+_IN_HOUSE = re.compile(
+    r"^(?:[a-z0-9-]{1,63}\.local|localhost|127\.\d{1,3}\.\d{1,3}\.\d{1,3}"
+    r"|10\.\d{1,3}\.\d{1,3}\.\d{1,3}|192\.168\.\d{1,3}\.\d{1,3}"
+    r"|172\.(?:1[6-9]|2\d|3[01])\.\d{1,3}\.\d{1,3})$",
+    re.IGNORECASE,
+)
 
 
 @dataclass
@@ -82,6 +96,33 @@ class ThuiswattsImplementation(
     def name(self) -> str:
         """Name shown if Home Assistant ever lists implementations."""
         return "Thuiswatts"
+
+    @property
+    def redirect_uri(self) -> str:
+        """Back to this Home Assistant itself, at the address the browser uses.
+
+        Home Assistant's default is My Home Assistant whenever `my` is loaded.
+        That page only works when the browser already stored the address of
+        this Home Assistant; otherwise it asks the resident to type it, and
+        its suggestion (homeassistant.local:8123) is wrong for an instance on
+        another name or port. The address the browser uses comes with every
+        flow request (HA-Frontend-Base). Our server accepts only an address
+        in the house as the way back, so anything else keeps the default.
+        """
+        request = http.current_request.get()
+        base = request.headers.get(HEADER_FRONTEND_BASE) if request else None
+        if base:
+            parts = urlsplit(base)
+            if (
+                parts.scheme in ("http", "https")
+                and parts.hostname
+                and _IN_HOUSE.match(parts.hostname)
+                and parts.path in ("", "/")
+                and not parts.username
+                and not parts.query
+            ):
+                return f"{parts.scheme}://{parts.netloc}{AUTH_CALLBACK_PATH}"
+        return super().redirect_uri
 
     async def async_generate_authorize_url(self, flow_id: str) -> str:
         """Make a fresh verifier for this flow, then build the URL."""
