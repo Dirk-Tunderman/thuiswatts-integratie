@@ -1,5 +1,5 @@
 name: Thuiswatts installatie
-version: "0.1.1"
+version: "0.1.2"
 slug: thuiswatts_installatie
 description: Zet de Thuiswatts-koppeling op je systeem en herstart daarna.
 url: https://github.com/Dirk-Tunderman/thuiswatts-integratie
@@ -14,5 +14,7 @@ map:
   - type: homeassistant_config
     read_only: false
 hassio_api: true
-hassio_role: backup
+# manager: the one role that may make the backup (/backups) AND restart (/core). With backup the restart got a 403 in a
+# real HAOS 18.4 (Supervisor), the integration never loaded and Koppel could not start (DIR-2056-3).
+hassio_role: manager
 homeassistant_api: true
