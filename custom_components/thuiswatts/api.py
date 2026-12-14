@@ -15,7 +15,8 @@ from typing import Any
 from aiohttp import ClientError, ClientResponseError, ClientTimeout
 
 from homeassistant.config_entries import ConfigEntry
-from homeassistant.core import HomeAssistant, State
+from homeassistant.const import EVENT_STATE_CHANGED
+from homeassistant.core import Event, HomeAssistant, State, callback
 from homeassistant.exceptions import ConfigEntryAuthFailed, HomeAssistantError
 from homeassistant.helpers import (
     area_registry as ar,
@@ -24,6 +25,7 @@ from homeassistant.helpers import (
 )
 from homeassistant.helpers.aiohttp_client import async_get_clientsession
 from homeassistant.helpers.config_entry_oauth2_flow import OAuth2Session
+from homeassistant.helpers.event import async_call_later
 
 from .machine import OPTIONS, PART_DOMAINS, is_control, machine_devices
 from .const import (
@@ -43,6 +45,9 @@ from .const import (
     PATH_KLAAR,
     PATH_OPHALEN,
     POLL_TIMEOUT,
+    PUSH_DELAY,
+    PUSH_DOMAINS,
+    PUSH_TIMEOUT,
     REFUSED_DOMAINS,
     REPORT_VERSION,
     RETRY_DELAY,
@@ -237,6 +242,10 @@ class Connection:
         self.switch_ready = asyncio.Event()
         self._http = async_get_clientsession(hass)
         self._failing = False
+        # A report on a change (DIR-2069): one waiting, one on its way at most.
+        self._push_handle = None
+        self._pushing = False
+        self._push_again = False
 
     def set_remote_enabled(self, enabled: bool) -> None:
         """Called by the switch."""
@@ -250,6 +259,9 @@ class Connection:
         with suppress(TimeoutError):
             async with asyncio.timeout(10):
                 await self.switch_ready.wait()
+
+        self.entry.async_on_unload(self.hass.bus.async_listen(EVENT_STATE_CHANGED, self._on_state_changed))
+        self.entry.async_on_unload(self._cancel_push)
 
         while True:
             if not self.remote_enabled:
@@ -287,6 +299,57 @@ class Connection:
             for command in commands[:MAX_COMMANDS]:
                 await self._execute(command)
 
+    # --- A report on a change (DIR-2069) ---------------------------------------
+
+    @callback
+    def _on_state_changed(self, event: Event) -> None:
+        """A device switched (also by hand on the wall): report it now."""
+        entity_id = event.data.get("entity_id", "")
+        if entity_id.split(".", 1)[0] not in PUSH_DOMAINS:
+            return
+        old, new = event.data.get("old_state"), event.data.get("new_state")
+        if old is not None and new is not None and old.state == new.state:
+            return  # only an attribute changed
+        entry = er.async_get(self.hass).async_get(entity_id)
+        if entry is not None and entry.platform == DOMAIN:
+            return  # our own switch
+        self._schedule_push()
+
+    @callback
+    def _schedule_push(self) -> None:
+        if not self.remote_enabled or self._failing or self._push_handle is not None:
+            return
+        self._push_handle = async_call_later(self.hass, PUSH_DELAY, self._push_now)
+
+    @callback
+    def _push_now(self, _now: Any) -> None:
+        self._push_handle = None
+        if self._pushing:
+            self._push_again = True
+            return
+        self.entry.async_create_background_task(self.hass, self._push(), f"{DOMAIN} report {self.entry.entry_id}")
+
+    @callback
+    def _cancel_push(self) -> None:
+        if self._push_handle is not None:
+            self._push_handle()
+            self._push_handle = None
+
+    async def _push(self) -> None:
+        """Send the report at once; run what the server has for us, like the long poll does."""
+        self._pushing = True
+        try:
+            commands = await self._poll(direct=True)
+            for command in commands[:MAX_COMMANDS]:
+                await self._execute(command)
+        except Exception as err:  # noqa: BLE001 - the long poll stays the way in; this is only sooner
+            _LOGGER.debug("Thuiswatts report on a change failed (%s)", type(err).__name__)
+        finally:
+            self._pushing = False
+        if self._push_again:
+            self._push_again = False
+            self._schedule_push()
+
     async def _retry_later(self, why: str) -> None:
         """Log the first failure as a warning, the rest at debug; then wait."""
         if not self._failing:
@@ -299,15 +362,20 @@ class Connection:
     def _headers(self) -> dict[str, str]:
         return {"Authorization": f"Bearer {self.session.token['access_token']}"}
 
-    async def _poll(self) -> list[Any]:
-        """Send the report and return the commands the server has for us."""
+    async def _poll(self, direct: bool = False) -> list[Any]:
+        """Send the report and return the commands the server has for us.
+
+        direct: a report on a change; the server answers at once instead of holding it.
+        """
         await self.session.async_ensure_token_valid()
         body = build_report(self.hass, self.version)
+        if direct:
+            body["direct"] = True
         async with self._http.post(
             f"{self.server}{PATH_OPHALEN}",
             json=body,
             headers=self._headers(),
-            timeout=ClientTimeout(total=POLL_TIMEOUT),
+            timeout=ClientTimeout(total=PUSH_TIMEOUT if direct else POLL_TIMEOUT),
         ) as resp:
             if resp.status == 401:
                 raise _LoggedOut

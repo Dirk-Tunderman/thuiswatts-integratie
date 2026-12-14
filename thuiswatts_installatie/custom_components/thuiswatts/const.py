@@ -19,6 +19,11 @@ REPORT_VERSION = 2
 POLL_TIMEOUT = 40  # seconds; the server holds a request up to 25 s
 RETRY_DELAY = 20  # seconds after a network error, 5xx or bad JSON
 IDLE_CHECK = 5  # seconds between checks while the off-switch is off
+PUSH_DELAY = 1.0  # seconds after a change before the report goes out (several changes, one report)
+PUSH_TIMEOUT = 10  # seconds for a report sent on a change; the server answers it at once
+# A change of state in these domains is reported at once (DIR-2069): a wall switch shows in the app within seconds,
+# not after the long poll's 25 s. Sensors are left to the long poll: a power reading changes every few seconds.
+PUSH_DOMAINS = frozenset({"light", "switch", "media_player", "vacuum", "cover", "fan", "climate", "select"})
 MAX_COMMANDS = 10  # per response
 MAX_ANDER = 300  # view-only items per report
 SERVICE_TIMEOUT = 10  # seconds for one light service call
