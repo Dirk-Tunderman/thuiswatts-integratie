@@ -39,13 +39,10 @@ log "De koppeling staat klaar."
 
 # 3. Restart, so the new integration loads.
 log "Stap 3 van 3: ik herstart je systeem. Dat duurt een paar minuten."
-code=$(curl -sS -o /dev/null -w '%{http_code}' --max-time 60 -X POST -H "$AUTH" \
-  -H "Content-Type: application/json" -d '{}' \
-  "$SUPERVISOR/core/api/services/homeassistant/restart" || true)
-if [ "$code" != "200" ]; then
-  code=$(curl -sS -o /dev/null -w '%{http_code}' --max-time 60 -X POST -H "$AUTH" \
-    "$SUPERVISOR/core/restart" || true)
-fi
+# The Supervisor's own restart answers when Home Assistant is back. Asking Home Assistant itself first (the old order)
+# dropped the answer mid-restart and made the second ask a 400, so the add-on ended in Error (DIR-2056-3, real HAOS).
+code=$(curl -sS -o /dev/null -w '%{http_code}' --max-time 600 -X POST -H "$AUTH" \
+  "$SUPERVISOR/core/restart" || true)
 if [ "$code" != "200" ]; then
   log "Herstarten lukte niet (code $code). Herstart je systeem zelf."
   exit 1
