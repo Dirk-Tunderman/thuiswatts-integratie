@@ -1,4 +1,5 @@
-"""Talk to the Thuiswatts server: report the house, run light commands.
+"""Talk to the Thuiswatts server: report the house, run light commands, and
+start, pause or stop a washing machine or dryer (DIR-2065).
 
 Everything here is outbound. The integration asks our server for work with a
 long poll; the server never connects to Home Assistant and never gets an HA token.
@@ -24,8 +25,10 @@ from homeassistant.helpers import (
 from homeassistant.helpers.aiohttp_client import async_get_clientsession
 from homeassistant.helpers.config_entry_oauth2_flow import OAuth2Session
 
+from .machine import OPTIONS, PART_DOMAINS, is_control, machine_devices
 from .const import (
     ANDER_DOMAINS,
+    MACHINE_SERVICES,
     COMMAND_DOMAIN,
     COMMAND_SERVICES,
     DOMAIN,
@@ -115,7 +118,36 @@ def build_report(hass: HomeAssistant, version: str) -> dict[str, Any]:
     candidates = [state for _, state in ranked]
     candidates += hass.states.async_all(sorted(ANDER_DOMAINS))
 
+    # The parts of a washing machine or dryer (DIR-2065) go first: a few per machine,
+    # and the app needs all of them to show the time left.
+    machines = machine_devices(hass)
+    parts: list[State] = []
+    if machines:
+        for state in hass.states.async_all(sorted(PART_DOMAINS)):
+            entry = entities.async_get(state.entity_id)
+            if entry and entry.device_id in machines and not entry.hidden_by and not entry.disabled_by:
+                parts.append(state)
+    part_ids = {state.entity_id for state in parts}
+
     ander = []
+    for state in parts:
+        if state.domain in REFUSED_DOMAINS or is_ours(state):
+            continue
+        entry = entities.async_get(state.entity_id)
+        device = devices.async_get(entry.device_id) if entry and entry.device_id else None
+        item = common(state)
+        item["c"] = state.attributes.get("device_class")
+        item["u"] = state.attributes.get("unit_of_measurement")
+        item["sc"] = state.attributes.get("state_class")
+        options = state.attributes.get("options")
+        if isinstance(options, list):
+            item["o"] = [o for o in options if isinstance(o, str)][:40]
+        item["t"] = entry.translation_key if entry else None
+        item["dn"] = (device.name_by_user or device.name) if device else None
+        item["w"] = True
+        ander.append(item)
+    candidates = [state for state in candidates if state.entity_id not in part_ids]
+
     for state in candidates:
         if len(ander) >= MAX_ANDER:
             break
@@ -139,16 +171,30 @@ def build_report(hass: HomeAssistant, version: str) -> dict[str, Any]:
 # --- Commands ----------------------------------------------------------------
 
 
-def refusal_reason(hass: HomeAssistant, entity_id: Any, service: Any) -> str | None:
+def refusal_reason(
+    hass: HomeAssistant, entity_id: Any, service: Any, option: Any = None
+) -> str | None:
     """Return why a command is refused, or None when it may run.
 
     The refusal set comes first and does not depend on what the server sends.
+    Lights: on, off, toggle. A washing machine or dryer (DIR-2065): its own
+    select to run, pause or stop, or its start/pause/stop button; nothing else.
     """
     if not isinstance(entity_id, str) or "." not in entity_id:
         return "no valid entity_id"
     domain = entity_id.split(".", 1)[0]
     if domain in REFUSED_DOMAINS:
         return f"domain {domain} is never operated"
+    if domain in MACHINE_SERVICES:
+        if service != MACHINE_SERVICES[domain]:
+            return "service not allowed"
+        if domain == "select" and option not in OPTIONS:
+            return "option not allowed"
+        if not is_control(hass, entity_id):
+            return "not the control of a washing machine or dryer"
+        if domain == "select" and option not in (hass.states.get(entity_id).attributes.get("options") or []):
+            return "this machine has no such option"
+        return None
     if domain != COMMAND_DOMAIN:
         return f"domain {domain} is not a light"
     if hass.states.get(entity_id) is None:
@@ -280,10 +326,11 @@ class Connection:
         entity_id = command.get("entity_id")
         service = command.get("service")
 
+        option = command.get("optie")
         if not self.remote_enabled:
             reason: str | None = "remote control is switched off"
         else:
-            reason = refusal_reason(self.hass, entity_id, service)
+            reason = refusal_reason(self.hass, entity_id, service, option)
         if reason is not None:
             # Never call a service, and never report the state of a refused entity.
             _LOGGER.warning(
@@ -291,6 +338,11 @@ class Connection:
                 command_id, entity_id, service, reason,
             )
             await self._report_done(command_id, None, None, refused=True)
+            return
+
+        domain = entity_id.split(".", 1)[0]
+        if domain in MACHINE_SERVICES:
+            await self._execute_machine(command_id, entity_id, domain, option)
             return
 
         data: dict[str, Any] = {"entity_id": entity_id}
@@ -327,6 +379,40 @@ class Connection:
             state.state if state else None,
             state.attributes.get("brightness") if state else None,
             refused=failed,
+        )
+
+    async def _execute_machine(
+        self, command_id: str, entity_id: str, domain: str, option: Any
+    ) -> None:
+        """Start, pause or stop a washing machine or dryer; report what HA says then.
+
+        A machine whose own remote control is off refuses in HA itself (for
+        SmartThings a ServiceValidationError); that is reported as refused.
+        """
+        data: dict[str, Any] = {"entity_id": entity_id}
+        if domain == "select":
+            data["option"] = option
+        failed = False
+        try:
+            async with asyncio.timeout(SERVICE_TIMEOUT):
+                await self.hass.services.async_call(
+                    domain, MACHINE_SERVICES[domain], data, blocking=True
+                )
+        except Exception as err:  # noqa: BLE001 - any failure is reported as refused
+            _LOGGER.warning(
+                "Thuiswatts command %s for %s failed: %s", command_id, entity_id, err
+            )
+            failed = True
+        # A select shows the machine's state: wait until it says what was asked.
+        if not failed and domain == "select":
+            for _ in range(int(STATE_WAIT / 0.2)):
+                state = self.hass.states.get(entity_id)
+                if state is not None and state.state == option:
+                    break
+                await asyncio.sleep(0.2)
+        state = self.hass.states.get(entity_id)
+        await self._report_done(
+            command_id, state.state if state else None, None, refused=failed
         )
 
     async def _report_done(

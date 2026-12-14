@@ -29,6 +29,9 @@ KLAAR_TIMEOUT = 10  # seconds for the answer to the server
 REFUSED_DOMAINS = frozenset({"lock", "alarm_control_panel", "camera"})
 COMMAND_DOMAIN = "light"
 COMMAND_SERVICES = frozenset({"turn_on", "turn_off", "toggle"})
+# A washing machine or dryer (DIR-2065): its own select (run, pause, stop) or its
+# start/pause/stop button, and only on a machine machine.py recognises.
+MACHINE_SERVICES = {"select": "select_option", "button": "press"}
 
 # Reported view only. Never lock, alarm_control_panel or camera.
 ANDER_DOMAINS = frozenset({"switch", "media_player", "vacuum", "climate", "cover", "fan"})
