@@ -1,0 +1,34 @@
+{
+  "config": {
+    "step": {
+      "reauth_confirm": {
+        "title": "Log in again with Thuiswatts",
+        "description": "Thuiswatts needs you to log in again for {huis}."
+      }
+    },
+    "abort": {
+      "already_configured": "This house is already linked",
+      "wrong_house": "You logged in for a different house. Log in for the house of this link.",
+      "reauth_successful": "Logged in again",
+      "missing_configuration": "Thuiswatts could not start the login. Restart and try again.",
+      "authorize_url_timeout": "Thuiswatts did not answer in time. Try again.",
+      "no_url_available": "No URL available. See [the help page]({docs_url}).",
+      "oauth_error": "Thuiswatts sent an invalid answer.",
+      "oauth_failed": "Logging in with Thuiswatts failed.",
+      "oauth_timeout": "Thuiswatts did not answer in time. Try again.",
+      "oauth_unauthorized": "Thuiswatts refused the login.",
+      "oauth_implementation_unavailable": "The Thuiswatts login is not available right now.",
+      "user_rejected_authorize": "Login cancelled: {error}"
+    },
+    "create_entry": {
+      "default": "Linked with Thuiswatts."
+    }
+  },
+  "entity": {
+    "switch": {
+      "op_afstand": {
+        "name": "Remote control"
+      }
+    }
+  }
+}

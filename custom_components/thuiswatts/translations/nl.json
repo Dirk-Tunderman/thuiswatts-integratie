@@ -1,0 +1,34 @@
+{
+  "config": {
+    "step": {
+      "reauth_confirm": {
+        "title": "Log opnieuw in met Thuiswatts",
+        "description": "Log opnieuw in met Thuiswatts voor {huis}."
+      }
+    },
+    "abort": {
+      "already_configured": "Dit huis is al gekoppeld",
+      "wrong_house": "Je logde in voor een ander huis. Log in voor het huis van deze koppeling.",
+      "reauth_successful": "Je bent opnieuw ingelogd",
+      "missing_configuration": "Inloggen met Thuiswatts kon niet starten. Herstart en probeer het opnieuw.",
+      "authorize_url_timeout": "Thuiswatts gaf niet op tijd antwoord. Probeer het opnieuw.",
+      "no_url_available": "Geen adres beschikbaar. Zie [de hulppagina]({docs_url}).",
+      "oauth_error": "Thuiswatts gaf een ongeldig antwoord.",
+      "oauth_failed": "Inloggen met Thuiswatts is mislukt.",
+      "oauth_timeout": "Thuiswatts gaf niet op tijd antwoord. Probeer het opnieuw.",
+      "oauth_unauthorized": "Thuiswatts weigerde het inloggen.",
+      "oauth_implementation_unavailable": "Inloggen met Thuiswatts kan nu niet.",
+      "user_rejected_authorize": "Inloggen afgebroken: {error}"
+    },
+    "create_entry": {
+      "default": "Gekoppeld met Thuiswatts."
+    }
+  },
+  "entity": {
+    "switch": {
+      "op_afstand": {
+        "name": "Op afstand"
+      }
+    }
+  }
+}

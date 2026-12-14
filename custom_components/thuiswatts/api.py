@@ -1,0 +1,347 @@
+"""Talk to the Thuiswatts server: report the house, run light commands.
+
+Everything here is outbound. The integration asks our server for work with a
+long poll; the server never connects to Home Assistant and never gets an HA token.
+"""
+
+from __future__ import annotations
+
+import asyncio
+from contextlib import suppress
+import logging
+from typing import Any
+
+from aiohttp import ClientError, ClientResponseError, ClientTimeout
+
+from homeassistant.config_entries import ConfigEntry
+from homeassistant.core import HomeAssistant, State
+from homeassistant.exceptions import ConfigEntryAuthFailed, HomeAssistantError
+from homeassistant.helpers import (
+    area_registry as ar,
+    device_registry as dr,
+    entity_registry as er,
+)
+from homeassistant.helpers.aiohttp_client import async_get_clientsession
+from homeassistant.helpers.config_entry_oauth2_flow import OAuth2Session
+
+from .const import (
+    ANDER_DOMAINS,
+    COMMAND_DOMAIN,
+    COMMAND_SERVICES,
+    DOMAIN,
+    ENERGY_DEVICE_CLASSES,
+    ENERGY_UNITS,
+    IDLE_CHECK,
+    KLAAR_TIMEOUT,
+    MAX_ANDER,
+    MAX_COMMANDS,
+    OTHER_SENSOR_DEVICE_CLASSES,
+    OTHER_SENSOR_UNITS,
+    PATH_KLAAR,
+    PATH_OPHALEN,
+    POLL_TIMEOUT,
+    REFUSED_DOMAINS,
+    REPORT_VERSION,
+    RETRY_DELAY,
+    SERVICE_TIMEOUT,
+    STATE_WAIT,
+)
+
+_LOGGER = logging.getLogger(__name__)
+
+
+class _LoggedOut(Exception):
+    """The server answered 401: the resident has to log in again."""
+
+
+# --- The report --------------------------------------------------------------
+
+
+def _sensor_rank(state: State) -> int | None:
+    """Return 0 for energy sensors, 1 for the other allowed sensors, else None."""
+    device_class = state.attributes.get("device_class")
+    unit = state.attributes.get("unit_of_measurement")
+    if device_class in ENERGY_DEVICE_CLASSES or unit in ENERGY_UNITS:
+        return 0
+    if device_class in OTHER_SENSOR_DEVICE_CLASSES or unit in OTHER_SENSOR_UNITS:
+        return 1
+    return None
+
+
+def build_report(hass: HomeAssistant, version: str) -> dict[str, Any]:
+    """Build the report from the current states; called fresh for every poll."""
+    entities = er.async_get(hass)
+    devices = dr.async_get(hass)
+    areas = ar.async_get(hass)
+
+    def common(state: State) -> dict[str, Any]:
+        """Fields shared by lights and view-only items."""
+        entry = entities.async_get(state.entity_id)
+        device = devices.async_get(entry.device_id) if entry and entry.device_id else None
+        # The entity's own area wins; otherwise the area of its device.
+        area_id = (entry.area_id if entry else None) or (device.area_id if device else None)
+        area = areas.async_get_area(area_id) if area_id else None
+        return {
+            "e": state.entity_id,
+            "s": state.state,
+            "n": state.name,
+            "k": area.name if area else None,
+            "a": area_id,
+            "f": device.manufacturer if device else None,
+            "m": device.model if device else None,
+            "i": entry.platform if entry else None,
+            "d": device.id if device else None,
+        }
+
+    def is_ours(state: State) -> bool:
+        entry = entities.async_get(state.entity_id)
+        return entry is not None and entry.platform == DOMAIN
+
+    lampen = []
+    for state in hass.states.async_all("light"):
+        if is_ours(state):
+            continue
+        item = common(state)
+        item["b"] = state.attributes.get("brightness")
+        lampen.append(item)
+
+    # Energy sensors first, then the other sensors, then the other domains,
+    # so the cap never drops a power or battery reading.
+    ranked: list[tuple[int, State]] = []
+    for state in hass.states.async_all("sensor"):
+        if (rank := _sensor_rank(state)) is not None:
+            ranked.append((rank, state))
+    ranked.sort(key=lambda pair: pair[0])
+    candidates = [state for _, state in ranked]
+    candidates += hass.states.async_all(sorted(ANDER_DOMAINS))
+
+    ander = []
+    for state in candidates:
+        if len(ander) >= MAX_ANDER:
+            break
+        if state.domain in REFUSED_DOMAINS or is_ours(state):
+            continue
+        item = common(state)
+        item["c"] = state.attributes.get("device_class")
+        item["u"] = state.attributes.get("unit_of_measurement")
+        item["sc"] = state.attributes.get("state_class")
+        ander.append(item)
+
+    return {
+        "versie": REPORT_VERSION,
+        "bron": "integratie",
+        "integratie": version,
+        "lampen": lampen,
+        "ander": ander,
+    }
+
+
+# --- Commands ----------------------------------------------------------------
+
+
+def refusal_reason(hass: HomeAssistant, entity_id: Any, service: Any) -> str | None:
+    """Return why a command is refused, or None when it may run.
+
+    The refusal set comes first and does not depend on what the server sends.
+    """
+    if not isinstance(entity_id, str) or "." not in entity_id:
+        return "no valid entity_id"
+    domain = entity_id.split(".", 1)[0]
+    if domain in REFUSED_DOMAINS:
+        return f"domain {domain} is never operated"
+    if domain != COMMAND_DOMAIN:
+        return f"domain {domain} is not a light"
+    if hass.states.get(entity_id) is None:
+        return "entity does not exist"
+    if service not in COMMAND_SERVICES:
+        return "service not allowed"
+    return None
+
+
+def _brightness_pct(value: Any) -> int | None:
+    """Clamp the requested brightness to 1..100; None when absent or invalid."""
+    if value is None or isinstance(value, bool):
+        return None
+    try:
+        return max(1, min(100, round(float(value))))
+    except (TypeError, ValueError):
+        return None
+
+
+class Connection:
+    """One long-poll loop for one config entry (one house)."""
+
+    def __init__(
+        self,
+        hass: HomeAssistant,
+        entry: ConfigEntry,
+        session: OAuth2Session,
+        server: str,
+        version: str,
+    ) -> None:
+        """Set up the connection; the loop starts in async_run."""
+        self.hass = hass
+        self.entry = entry
+        self.session = session
+        self.server = server
+        self.version = version
+        # The resident's own off-switch ("Thuiswatts op afstand").
+        self.remote_enabled = True
+        # Set once the switch has restored its last state.
+        self.switch_ready = asyncio.Event()
+        self._http = async_get_clientsession(hass)
+        self._failing = False
+
+    def set_remote_enabled(self, enabled: bool) -> None:
+        """Called by the switch."""
+        self.remote_enabled = enabled
+        self.switch_ready.set()
+
+    async def async_run(self) -> None:
+        """Poll the server until the entry unloads or the server says 401."""
+        # Wait briefly for the switch, so a switched-off house never polls after a
+        # restart. A disabled switch never reports; then we keep the default (on).
+        with suppress(TimeoutError):
+            async with asyncio.timeout(10):
+                await self.switch_ready.wait()
+
+        while True:
+            if not self.remote_enabled:
+                await asyncio.sleep(IDLE_CHECK)
+                continue
+            try:
+                commands = await self._poll()
+            except _LoggedOut:
+                _LOGGER.warning("Thuiswatts asks to log in again; polling stopped")
+                self.entry.async_start_reauth(self.hass)
+                return
+            except ConfigEntryAuthFailed:
+                # The token refresh failed for good; the helper started reauth.
+                _LOGGER.warning("Thuiswatts login expired; polling stopped")
+                return
+            except ClientResponseError as err:
+                if 400 <= err.status < 500 and err.status != 429:
+                    # Older HA: a refused token refresh arrives as a plain 4xx.
+                    _LOGGER.warning("Thuiswatts login refused; polling stopped")
+                    self.entry.async_start_reauth(self.hass)
+                    return
+                await self._retry_later(f"status {err.status}")
+                continue
+            except (ClientError, TimeoutError, ValueError, HomeAssistantError) as err:
+                await self._retry_later(type(err).__name__)
+                continue
+            except Exception:  # noqa: BLE001 - the loop must never die
+                _LOGGER.exception("Unexpected error in the Thuiswatts loop")
+                await asyncio.sleep(RETRY_DELAY)
+                continue
+
+            if self._failing:
+                _LOGGER.info("Connection with Thuiswatts restored")
+                self._failing = False
+            for command in commands[:MAX_COMMANDS]:
+                await self._execute(command)
+
+    async def _retry_later(self, why: str) -> None:
+        """Log the first failure as a warning, the rest at debug; then wait."""
+        if not self._failing:
+            _LOGGER.warning("Thuiswatts not reachable (%s); retrying every %s s", why, RETRY_DELAY)
+            self._failing = True
+        else:
+            _LOGGER.debug("Thuiswatts still not reachable (%s)", why)
+        await asyncio.sleep(RETRY_DELAY)
+
+    def _headers(self) -> dict[str, str]:
+        return {"Authorization": f"Bearer {self.session.token['access_token']}"}
+
+    async def _poll(self) -> list[Any]:
+        """Send the report and return the commands the server has for us."""
+        await self.session.async_ensure_token_valid()
+        body = build_report(self.hass, self.version)
+        async with self._http.post(
+            f"{self.server}{PATH_OPHALEN}",
+            json=body,
+            headers=self._headers(),
+            timeout=ClientTimeout(total=POLL_TIMEOUT),
+        ) as resp:
+            if resp.status == 401:
+                raise _LoggedOut
+            resp.raise_for_status()
+            data = await resp.json(content_type=None)
+        if not isinstance(data, dict) or not isinstance(data.get("opdrachten", []), list):
+            raise ValueError("unexpected answer")
+        return data.get("opdrachten", [])
+
+    async def _execute(self, command: Any) -> None:
+        """Run one light command, or refuse it; then tell the server."""
+        if not isinstance(command, dict) or not isinstance(command.get("id"), str):
+            _LOGGER.warning("Thuiswatts sent a command without an id; ignored")
+            return
+        command_id = command["id"]
+        entity_id = command.get("entity_id")
+        service = command.get("service")
+
+        if not self.remote_enabled:
+            reason: str | None = "remote control is switched off"
+        else:
+            reason = refusal_reason(self.hass, entity_id, service)
+        if reason is not None:
+            # Never call a service, and never report the state of a refused entity.
+            _LOGGER.warning(
+                "Refused Thuiswatts command %s for %s (%s): %s",
+                command_id, entity_id, service, reason,
+            )
+            await self._report_done(command_id, None, None, refused=True)
+            return
+
+        data: dict[str, Any] = {"entity_id": entity_id}
+        if service == "turn_on" and (pct := _brightness_pct(command.get("helderheid"))):
+            data["brightness_pct"] = pct
+        before = self.hass.states.get(entity_id)
+        expected = {"turn_on": "on", "turn_off": "off"}.get(
+            service, "off" if before and before.state == "on" else "on"
+        )
+
+        failed = False
+        try:
+            async with asyncio.timeout(SERVICE_TIMEOUT):
+                await self.hass.services.async_call(
+                    COMMAND_DOMAIN, service, data, blocking=True
+                )
+        except Exception as err:  # noqa: BLE001 - any failure is reported as refused
+            _LOGGER.warning(
+                "Thuiswatts command %s for %s failed: %s", command_id, entity_id, err
+            )
+            failed = True
+
+        # Give the light up to STATE_WAIT seconds to reach the expected state.
+        if not failed:
+            for _ in range(int(STATE_WAIT / 0.2)):
+                state = self.hass.states.get(entity_id)
+                if state is not None and state.state == expected:
+                    break
+                await asyncio.sleep(0.2)
+
+        state = self.hass.states.get(entity_id)
+        await self._report_done(
+            command_id,
+            state.state if state else None,
+            state.attributes.get("brightness") if state else None,
+            refused=failed,
+        )
+
+    async def _report_done(
+        self, command_id: str, staat: str | None, brightness: Any, *, refused: bool
+    ) -> None:
+        """POST the outcome of one command; a failure here is only logged."""
+        body = {"id": command_id, "staat": staat, "b": brightness, "geweigerd": refused}
+        try:
+            async with self._http.post(
+                f"{self.server}{PATH_KLAAR}",
+                json=body,
+                headers=self._headers(),
+                timeout=ClientTimeout(total=KLAAR_TIMEOUT),
+            ) as resp:
+                if resp.status >= 400:
+                    _LOGGER.debug("Thuiswatts klaar answered %s", resp.status)
+        except (ClientError, TimeoutError) as err:
+            _LOGGER.debug("Could not report command %s: %s", command_id, err)

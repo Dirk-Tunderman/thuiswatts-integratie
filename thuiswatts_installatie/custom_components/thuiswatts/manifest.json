@@ -1,0 +1,13 @@
+{
+  "domain": "thuiswatts",
+  "name": "Thuiswatts",
+  "codeowners": ["@Dirk-Tunderman"],
+  "config_flow": true,
+  "dependencies": ["auth", "http"],
+  "documentation": "https://github.com/Dirk-Tunderman/thuiswatts-integratie",
+  "integration_type": "hub",
+  "iot_class": "cloud_polling",
+  "issue_tracker": "https://github.com/Dirk-Tunderman/thuiswatts-integratie/issues",
+  "requirements": [],
+  "version": "0.1.0"
+}

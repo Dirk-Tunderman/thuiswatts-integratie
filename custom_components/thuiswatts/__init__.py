@@ -1,0 +1,164 @@
+"""Thuiswatts: show the house in the Thuiswatts app, switch lights on request.
+
+The integration only talks outbound to the Thuiswatts server. It reports the
+devices of the house and runs light commands; locks, alarm panels and cameras
+are refused here, whatever the server sends (see api.refusal_reason).
+"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+import logging
+from typing import Any
+
+try:  # Home Assistant 2026 validates config with probatio, older versions with voluptuous.
+    import probatio as vol
+except ImportError:  # pragma: no cover
+    import voluptuous as vol
+
+from homeassistant.config_entries import ConfigEntry
+from homeassistant.const import Platform
+from homeassistant.core import HomeAssistant, callback
+from homeassistant.helpers import config_entry_oauth2_flow, config_validation as cv
+from homeassistant.helpers.typing import ConfigType
+from homeassistant.loader import async_get_integration
+
+from .api import Connection
+from .const import (
+    CLIENT_ID,
+    CONF_SERVER,
+    DEFAULT_SERVER,
+    DOMAIN,
+    PATH_AUTHORIZE,
+    PATH_TOKEN,
+)
+
+_LOGGER = logging.getLogger(__name__)
+
+PLATFORMS = [Platform.SWITCH]
+
+# TEST ONLY: `thuiswatts: server: http://127.0.0.1:5999` in configuration.yaml
+# points the integration at a local test server. A resident never sets this.
+CONFIG_SCHEMA = vol.Schema(
+    {DOMAIN: vol.Schema({vol.Optional(CONF_SERVER): cv.url})},
+    extra=vol.ALLOW_EXTRA,
+)
+
+DATA_SERVER = f"{DOMAIN}_server"
+
+
+@dataclass
+class ThuiswattsData:
+    """What one config entry keeps while it runs."""
+
+    connection: Connection
+
+
+type ThuiswattsConfigEntry = ConfigEntry[ThuiswattsData]
+
+
+class ThuiswattsImplementation(
+    config_entry_oauth2_flow.LocalOAuth2ImplementationWithPkce
+):
+    """Inloggen met Thuiswatts: OAuth2 with PKCE and no client secret.
+
+    The base class makes one code verifier per instance, and one instance lives
+    for the whole Home Assistant run, so every login would reuse it. We make a
+    fresh verifier per flow instead and keep it by flow id until the token request.
+    """
+
+    def __init__(self, hass: HomeAssistant, server: str) -> None:
+        """Point the implementation at our server."""
+        super().__init__(
+            hass,
+            DOMAIN,
+            client_id=CLIENT_ID,
+            authorize_url=f"{server}{PATH_AUTHORIZE}",
+            token_url=f"{server}{PATH_TOKEN}",
+        )
+        self._verifiers: dict[str, str] = {}
+
+    @property
+    def name(self) -> str:
+        """Name shown if Home Assistant ever lists implementations."""
+        return "Thuiswatts"
+
+    async def async_generate_authorize_url(self, flow_id: str) -> str:
+        """Make a fresh verifier for this flow, then build the URL."""
+        if len(self._verifiers) > 50:  # abandoned logins; keep the dict small
+            self._verifiers.clear()
+        # extra_authorize_data reads self.code_verifier; the base method reads it
+        # before its first await, so concurrent flows cannot mix them up.
+        self.code_verifier = self.generate_code_verifier(128)
+        self._verifiers[flow_id] = self.code_verifier
+        return await super().async_generate_authorize_url(flow_id)
+
+    async def async_resolve_external_data(self, external_data: Any) -> dict:
+        """Swap the code for tokens with the verifier of this flow."""
+        state = external_data["state"]
+        verifier = self._verifiers.pop(state["flow_id"], self.code_verifier)
+        return await self._token_request(
+            {
+                "grant_type": "authorization_code",
+                "code": external_data["code"],
+                "redirect_uri": state["redirect_uri"],
+                "code_verifier": verifier,
+            }
+        )
+
+
+@callback
+def async_register_implementation(hass: HomeAssistant) -> None:
+    """Register our login once. Safe to call again.
+
+    async_setup only runs at startup when the integration has an entry or YAML,
+    so the config flow calls this too before the very first login.
+    """
+    implementations = hass.data.get(config_entry_oauth2_flow.DATA_IMPLEMENTATIONS, {})
+    if DOMAIN in implementations.get(DOMAIN, {}):
+        return
+    server = hass.data.get(DATA_SERVER, DEFAULT_SERVER)
+    config_entry_oauth2_flow.async_register_implementation(
+        hass, DOMAIN, ThuiswattsImplementation(hass, server)
+    )
+
+
+async def async_setup(hass: HomeAssistant, config: ConfigType) -> bool:
+    """Read the test-only server override and register the login."""
+    server = config.get(DOMAIN, {}).get(CONF_SERVER, DEFAULT_SERVER).rstrip("/")
+    if server != DEFAULT_SERVER:
+        _LOGGER.warning("Thuiswatts uses test server %s", server)
+    hass.data[DATA_SERVER] = server
+    async_register_implementation(hass)
+    return True
+
+
+async def async_setup_entry(hass: HomeAssistant, entry: ThuiswattsConfigEntry) -> bool:
+    """Start the long-poll loop for this house."""
+    async_register_implementation(hass)
+    implementation = (
+        await config_entry_oauth2_flow.async_get_config_entry_implementation(hass, entry)
+    )
+    session = config_entry_oauth2_flow.OAuth2Session(hass, entry, implementation)
+    integration = await async_get_integration(hass, DOMAIN)
+    connection = Connection(
+        hass,
+        entry,
+        session,
+        hass.data.get(DATA_SERVER, DEFAULT_SERVER),
+        str(integration.version),
+    )
+    entry.runtime_data = ThuiswattsData(connection=connection)
+
+    # The switch first, so the loop knows whether the resident switched it off.
+    await hass.config_entries.async_forward_entry_setups(entry, PLATFORMS)
+    # Cancelled by Home Assistant when the entry unloads.
+    entry.async_create_background_task(
+        hass, connection.async_run(), f"{DOMAIN} poll {entry.entry_id}"
+    )
+    return True
+
+
+async def async_unload_entry(hass: HomeAssistant, entry: ThuiswattsConfigEntry) -> bool:
+    """Stop the loop (by unloading) and the switch."""
+    return await hass.config_entries.async_unload_platforms(entry, PLATFORMS)

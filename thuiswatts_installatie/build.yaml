@@ -1,0 +1,5 @@
+# 3.23 is the current base; it has no armv7 image any more, so armv7 stays on 3.22.
+build_from:
+  aarch64: ghcr.io/home-assistant/aarch64-base:3.23
+  amd64: ghcr.io/home-assistant/amd64-base:3.23
+  armv7: ghcr.io/home-assistant/armv7-base:3.22
