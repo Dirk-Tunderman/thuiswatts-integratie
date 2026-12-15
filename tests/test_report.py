@@ -24,8 +24,9 @@ def st(entity_id, state="on", **attrs):
 
 
 def ent(entity_id, platform, device_id=None, category=None, area_id=None, hidden=None, disabled=None):
-    return NS(entity_id=entity_id, platform=platform, device_id=device_id, area_id=area_id,
-              entity_category=category, hidden_by=hidden, disabled_by=disabled, translation_key=None)
+    return NS(entity_id=entity_id, domain=entity_id.split(".")[0], platform=platform, device_id=device_id, area_id=area_id,
+              entity_category=category, hidden_by=hidden, disabled_by=disabled, translation_key=None,
+              name=None, original_name=entity_id.split(".")[1], original_device_class=None, unit_of_measurement=None)
 
 
 STATES = [
@@ -79,9 +80,20 @@ class States:
         return [s for s in STATES if s.domain in domains]
 
 
-hass = NS(states=States())
-api.er = NS(async_get=lambda h: NS(async_get=ENTS.get))
-api.dr = NS(async_get=lambda h: NS(async_get=DEVS.get))
+# registry-only entities (disabled): no state
+ENTS["sensor.iphone_battery"] = ent("sensor.iphone_battery", "mobile_app", "d_ip", EntityCategory.DIAGNOSTIC, disabled="integration")
+ENTS["lock.slot_uit"] = ent("lock.slot_uit", "x", None, None, disabled="user")
+ENTS["sensor.thuiswatts_zelf"] = ent("sensor.thuiswatts_zelf", "thuiswatts", None, None, disabled="integration")
+ENTS["sensor.cfg_uit"] = ent("sensor.cfg_uit", "x", None, None, disabled="config_entry")
+ENTS["binary_sensor.user_uit"] = ent("binary_sensor.user_uit", "x", None, None, disabled="user")
+DEVS["d_host"] = NS(id="d_host", name="Host", name_by_user=None, manufacturer="Home Assistant", model=None, area_id=None, entry_type=DeviceEntryType.SERVICE, primary_config_entry="c1", config_entries={"c1"}, disabled_by=None)
+for _d in DEVS.values():
+    _d.__dict__.setdefault("primary_config_entry", "c1")
+    _d.__dict__.setdefault("config_entries", {"c1"})
+    _d.__dict__.setdefault("disabled_by", None)
+hass = NS(states=States(), config_entries=NS(async_get_entry=lambda i: NS(domain="hassio") if i == "c1" else None))
+api.er = NS(async_get=lambda h: NS(async_get=ENTS.get, entities=ENTS))
+api.dr = NS(async_get=lambda h: NS(async_get=DEVS.get, devices=DEVS))
 api.ar = NS(async_get=lambda h: NS(async_get_area=AREAS.get, async_list_areas=lambda: list(AREAS.values())))
 api.fr = NS(async_get=lambda h: NS(async_get_floor=FLOORS.get))
 api.machine_devices = lambda h: {}
@@ -113,6 +125,26 @@ assert {r["n"] for r in report["ruimtes"]} == {"Meterkast", "Zolder", "Leeg"}
 zolder = next(r for r in report["ruimtes"] if r["a"] == "a_zolder")
 assert zolder == {"a": "a_zolder", "n": "Zolder", "f": "Begane grond", "fl": 0}
 assert next(r for r in report["ruimtes"] if r["a"] == "a_leeg")["f"] is None
+# every device, also one without entities; the switched-off entities, no state, never lock
+assert {a["d"] for a in report["apparaten"]} == {"d_cast", "d_em", "d_sun", "d_ip", "d_host"}
+host = next(a for a in report["apparaten"] if a["d"] == "d_host")
+assert host == {"d": "d_host", "n": "Host", "f": "Home Assistant", "m": None, "dt": "service", "a": None, "i": "hassio", "dis": None}
+uit = {u["e"]: u for u in report["uitgezet"]}
+assert set(uit) == {"sensor.verborgen", "sensor.iphone_battery", "sensor.thuiswatts_zelf", "sensor.cfg_uit", "binary_sensor.user_uit", "binary_sensor.leeg_diag"}, set(uit)
+assert uit["sensor.iphone_battery"] == {"e": "sensor.iphone_battery", "n": "iphone_battery", "d": "d_ip", "i": "mobile_app", "c": None, "u": None, "ec": "diagnostic", "x": "integration", "h": None}
+assert uit["sensor.verborgen"]["x"] is None and uit["sensor.verborgen"]["h"] == "user"
+
+# aanzetten_refusal: only sensor/binary_sensor disabled by integration or user, never ours
+assert api.aanzetten_refusal(ENTS["sensor.iphone_battery"]) is None
+assert api.aanzetten_refusal(ENTS["binary_sensor.user_uit"]) is None
+assert api.aanzetten_refusal(None)
+assert api.aanzetten_refusal(ENTS["sensor.thuiswatts_zelf"])
+assert api.aanzetten_refusal(ENTS["sensor.cfg_uit"])        # disabled_by config_entry
+assert api.aanzetten_refusal(ENTS["sensor.verborgen"])      # only hidden, not disabled
+assert api.aanzetten_refusal(ENTS["lock.slot_uit"])
+assert api.aanzetten_refusal(ENTS["light.lamp"])
+assert api.aanzetten_refusal(ENTS["switch.thuiswatts_remote_control"])
+assert api.aanzetten_refusal(ENTS["update.core"])
 import json  # noqa: E402
 json.dumps(report)  # enums must be plain strings
 print("ok", len(ids), "ander,", len(report["ruimtes"]), "ruimtes")

@@ -26,6 +26,12 @@ PUSH_TIMEOUT = 10  # seconds for a report sent on a change; the server answers i
 PUSH_DOMAINS = frozenset({"light", "switch", "media_player", "vacuum", "cover", "fan", "climate", "select"})
 MAX_COMMANDS = 10  # per response
 MAX_RUIMTES = 100  # areas per report
+MAX_APPARATEN = 200  # devices per report
+MAX_UITGEZET = 300  # switched-off entities per report
+# DIR-2078: a member may let Home Assistant read a sensor it had switched off
+COMMAND_AANZETTEN = "aanzetten"
+AANZETTEN_DOMAINS = frozenset({"sensor", "binary_sensor"})
+AANZETTEN_DISABLED_BY = frozenset({"integration", "user"})
 MAX_ANDER = 500  # view-only items per report
 SERVICE_TIMEOUT = 10  # seconds for one light service call
 STATE_WAIT = 3  # seconds to wait for the light to reach the expected state

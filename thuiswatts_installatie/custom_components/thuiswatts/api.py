@@ -31,6 +31,9 @@ from homeassistant.helpers.event import async_call_later
 from .bijwerken import find_addon, update_and_start
 from .machine import OPTIONS, PART_DOMAINS, is_control, machine_devices
 from .const import (
+    AANZETTEN_DISABLED_BY,
+    AANZETTEN_DOMAINS,
+    COMMAND_AANZETTEN,
     ANDER_DOMAINS,
     MACHINE_SERVICES,
     COMMAND_DOMAIN,
@@ -41,8 +44,10 @@ from .const import (
     IDLE_CHECK,
     KLAAR_TIMEOUT,
     MAX_ANDER,
+    MAX_APPARATEN,
     MAX_COMMANDS,
     MAX_RUIMTES,
+    MAX_UITGEZET,
     OTHER_SENSOR_DEVICE_CLASSES,
     OTHER_SENSOR_UNITS,
     PATH_KLAAR,
@@ -199,6 +204,39 @@ def build_report(hass: HomeAssistant, version: str) -> dict[str, Any]:
             "fl": floor.level if floor else None,
         })
 
+    # Every device of the registry, and the entities Home Assistant has switched off or hidden (DIR-2078).
+    apparaten = []
+    for device in list(devices.devices.values())[:MAX_APPARATEN]:
+        config_id = device.primary_config_entry or next(iter(device.config_entries), None)
+        config = hass.config_entries.async_get_entry(config_id) if config_id else None
+        apparaten.append({
+            "d": device.id,
+            "n": device.name_by_user or device.name,
+            "f": device.manufacturer,
+            "m": device.model,
+            "dt": _plain(device.entry_type),
+            "a": device.area_id,
+            "i": config.domain if config else None,
+            "dis": _plain(device.disabled_by),
+        })
+    uitgezet = []
+    for entry in list(entities.entities.values()):
+        if len(uitgezet) >= MAX_UITGEZET:
+            break
+        if entry.domain in REFUSED_DOMAINS or not (entry.disabled_by or entry.hidden_by):
+            continue
+        uitgezet.append({
+            "e": entry.entity_id,
+            "n": entry.name or entry.original_name,
+            "d": entry.device_id,
+            "i": entry.platform,
+            "c": entry.original_device_class,
+            "u": entry.unit_of_measurement,
+            "ec": _plain(entry.entity_category),
+            "x": _plain(entry.disabled_by),
+            "h": _plain(entry.hidden_by),
+        })
+
     return {
         "versie": REPORT_VERSION,
         "bron": "integratie",
@@ -206,6 +244,8 @@ def build_report(hass: HomeAssistant, version: str) -> dict[str, Any]:
         "lampen": lampen,
         "ander": ander,
         "ruimtes": ruimtes,
+        "apparaten": apparaten,
+        "uitgezet": uitgezet,
     }
 
 
@@ -217,6 +257,23 @@ def _plain(value: Any) -> str | None:
 
 
 # --- Commands ----------------------------------------------------------------
+
+
+def aanzetten_refusal(entry: Any) -> str | None:
+    """Why a switched-off entity may not be enabled (DIR-2078), or None.
+
+    Only a sensor or binary sensor, only when Home Assistant itself or the user
+    switched it off, never one of ours.
+    """
+    if entry is None:
+        return "entity does not exist"
+    if entry.domain not in AANZETTEN_DOMAINS or entry.domain in REFUSED_DOMAINS:
+        return f"domain {entry.domain} cannot be enabled"
+    if entry.platform == DOMAIN:
+        return "our own entities are not enabled this way"
+    if _plain(entry.disabled_by) not in AANZETTEN_DISABLED_BY:
+        return "not disabled by the integration or the user"
+    return None
 
 
 def refusal_reason(
@@ -438,6 +495,9 @@ class Connection:
         service = command.get("service")
 
         option = command.get("optie")
+        if command.get("type") == COMMAND_AANZETTEN:
+            await self._execute_aanzetten(command_id, entity_id)
+            return
         if service == SERVICE_UPDATE and entity_id is None:
             await self._execute_update(command_id)
             return
@@ -494,6 +554,32 @@ class Connection:
             state.attributes.get("brightness") if state else None,
             refused=failed,
         )
+
+    async def _execute_aanzetten(self, command_id: str, entity_id: Any) -> None:
+        """Enable a switched-off sensor (DIR-2078) on a member's tap; HA reloads its entry by itself."""
+        reason: str | None
+        registry = er.async_get(self.hass)
+        if not self.remote_enabled:
+            reason = "remote control is switched off"
+        elif not isinstance(entity_id, str):
+            reason = "no valid entity_id"
+        else:
+            entry = registry.async_get(entity_id)
+            reason = aanzetten_refusal(entry)
+        if reason is not None:
+            _LOGGER.warning("Refused Thuiswatts enable %s (%s): %s", command_id, entity_id, reason)
+            await self._report_done(command_id, None, None, refused=True)
+            return
+        failed = False
+        try:
+            update: dict[str, Any] = {"disabled_by": None}
+            if _plain(entry.hidden_by) in AANZETTEN_DISABLED_BY:
+                update["hidden_by"] = None
+            registry.async_update_entity(entity_id, **update)
+        except Exception as err:  # noqa: BLE001 - reported as refused
+            _LOGGER.warning("Thuiswatts enable %s for %s failed: %s", command_id, entity_id, err)
+            failed = True
+        await self._report_done(command_id, None if failed else "aangezet", None, refused=failed)
 
     async def _execute_update(self, command_id: str) -> None:
         """Bijwerken (DIR-2067-2): answer at once, then update our add-on and start it.
