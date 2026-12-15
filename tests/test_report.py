@@ -170,6 +170,25 @@ assert api.build_report(hass, "0.2.6")["ander"][0]["ic"] is None or True  # with
 STATES.remove(next(x for x in STATES if x.entity_id == "sensor.raar_icoon"))
 STATES.remove(next(x for x in STATES if x.entity_id == "sensor.eigen"))
 print("ok iconen")
+
+# --- The other attributes for Alle data (DIR-2078-3): cleaned, never a location or a key; within the budget ---
+STATES.append(st("device_tracker.telefoon", "home", source_type="gps", latitude=51.8, longitude=5.8, gps_accuracy=5, battery_level=80))
+STATES.append(st("media_player.tv", "playing", media_title="Journaal", entity_picture="/api/media_player_proxy/x?token=abc", volume_level=0.3,
+                 source_list=["HDMI 1", "TV"], groep={"a": 1}, lang="x" * 500, access_token="geheim"))
+report = api.build_report(hass, "0.2.6", ICONS)
+by = {i["e"]: i for i in report["ander"]}
+assert by["device_tracker.telefoon"]["at"] == {"source_type": "gps", "battery_level": 80}, by["device_tracker.telefoon"]["at"]
+assert by["media_player.tv"]["at"] == {"media_title": "Journaal", "volume_level": 0.3, "source_list": ["HDMI 1", "TV"]}, by["media_player.tv"]["at"]
+assert by["sun.sun"]["at"] is None and "lw" in by["sun.sun"]
+assert "geheim" not in json.dumps(report) and "token=" not in json.dumps(report) and "51.8" not in json.dumps(report)
+api.REPORT_BUDGET = 200
+report = api.build_report(hass, "0.2.6", ICONS)
+assert all(i.get("at") is None for i in report["ander"]), "past the budget the attributes go"
+assert {i["e"] for i in report["ander"]} >= {"media_player.tv", "device_tracker.telefoon"}, "never a value"
+api.REPORT_BUDGET = 140_000
+for gone in ("device_tracker.telefoon", "media_player.tv"):
+    STATES.remove(next(x for x in STATES if x.entity_id == gone))
+print("ok attributen")
 print("ok", len(ids), "ander,", len(report["ruimtes"]), "ruimtes")
 
 # --- A strange entity or device never stops the report (P10, Dirk 15-12: "geen stomme fouten") ---

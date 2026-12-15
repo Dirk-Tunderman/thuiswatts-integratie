@@ -10,6 +10,7 @@ from __future__ import annotations
 import asyncio
 import json
 import re
+from enum import Enum
 from contextlib import suppress
 import logging
 from typing import Any
@@ -135,6 +136,53 @@ def _safe(make: Any, what: Any) -> dict[str, Any] | None:
 
 _ICON = re.compile(r"^mdi:[a-z0-9-]{1,64}$")
 
+# The other attributes of a value, for the resident's Alle data (DIR-2078-3): what the report already carries is left
+# out, and what is private or a key never leaves the house (a phone's location, a token in a picture's address).
+_ATTR_KNOWN = {"friendly_name", "unit_of_measurement", "device_class", "state_class", "icon", "options", "supported_features"}
+_ATTR_PRIVATE = re.compile(r"token|passw|secret|api_?key|auth|access|cookie|latitude|longitude|gps|altitude|location|picture|url|address|mac$|^ip$|ssid|bssid", re.I)
+_ATTR_MAX = 25
+REPORT_BUDGET = 140_000  # bytes; the server takes 160 kB per report: past this the attributes go first, never the values
+
+
+def _attr_value(value: Any) -> Any:
+    """An attribute as plain JSON (text, number, yes/no, a short list), or _SKIP."""
+    if value is None or isinstance(value, bool):
+        return value
+    if isinstance(value, (int, float)):
+        return value if value == value and abs(value) != float("inf") else _SKIP
+    if isinstance(value, str):
+        return _SKIP if "token=" in value or len(value) > 200 else value[:120]
+    if hasattr(value, "isoformat"):
+        return value.isoformat()
+    if isinstance(value, (list, tuple)):
+        items = [_attr_value(v) for v in list(value)[:10]]
+        if all(i is not _SKIP and not isinstance(i, list) for i in items):
+            return items
+        return _SKIP
+    if isinstance(value, Enum):
+        return _plain(value)
+    return _SKIP
+
+
+_SKIP = object()
+
+
+def _attributes(state: State) -> dict[str, Any] | None:
+    """The other attributes of a state, cleaned; None when it has none."""
+    out: dict[str, Any] = {}
+    for key, value in list(state.attributes.items())[:80]:
+        if not isinstance(key, str) or key in _ATTR_KNOWN or _ATTR_PRIVATE.search(key):
+            continue
+        try:
+            clean = _attr_value(value)
+        except Exception:  # noqa: BLE001 - one strange attribute is skipped
+            continue
+        if clean is not _SKIP:
+            out[key[:40]] = clean
+        if len(out) >= _ATTR_MAX:
+            break
+    return out or None
+
 
 def _icon_of(spec: Any, state: str | None) -> str | None:
     """The icon of one icons.json entry: its icon for this state, else its default."""
@@ -256,6 +304,8 @@ def build_report(hass: HomeAssistant, version: str, icons: dict[str, Any] | None
         item["dt"] = _plain(device.entry_type) if device else None
         item["lu"] = state.last_changed.isoformat() if state.last_changed else None
         item["ic"] = entity_icon(entry, state, icons)
+        item["lw"] = state.last_updated.isoformat() if getattr(state, "last_updated", None) else None
+        item["at"] = _attributes(state)
         return item
 
     def visible(state: State) -> bool:
@@ -391,6 +441,15 @@ def build_report(hass: HomeAssistant, version: str, icons: dict[str, Any] | None
             continue
         if (item := _safe(uit_item, entry)) is not None:
             uitgezet.append(item)
+
+    # within the server's limit: past the budget the attributes go, from the end, never a value
+    size = len(json.dumps({"ander": ander, "uitgezet": uitgezet, "apparaten": apparaten, "lampen": lampen, "ruimtes": ruimtes}))
+    for item in reversed(ander):
+        if size <= REPORT_BUDGET:
+            break
+        if item.get("at"):
+            size -= len(json.dumps(item["at"])) + 8
+            item["at"] = None
 
     return {
         "versie": REPORT_VERSION,
