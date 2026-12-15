@@ -13,6 +13,7 @@ CONFIG_DIR="${TW_CONFIG_DIR:-/homeassistant}"
 SUPERVISOR="${TW_SUPERVISOR:-http://supervisor}"
 DATA_DIR="${TW_DATA_DIR:-/data}"
 BUNDLE="${TW_BUNDLE:-/thuiswatts/custom_components/thuiswatts}"
+SERVER="${TW_SERVER:-https://app.thuiswatts.nl}"
 
 TARGET="$CONFIG_DIR/custom_components/thuiswatts"
 MARK="$DATA_DIR/herstart-versie"
@@ -54,6 +55,34 @@ restart_once() {
   fi
 }
 
+# Tell the Thuiswatts app that Home Assistant is ready, once its Koppel page answers (DIR-2067-4). While HA starts that
+# page is a bare 404; the app holds Koppel back until this ping. It carries only the version: no house, no token, nothing
+# of the home; our server ties it to the resident by the public address it comes from, and keeps that 30 minutes.
+ha_url() {
+  local port
+  port=$(curl -sS --max-time 10 -H "$AUTH" "$SUPERVISOR/core/info" 2>/dev/null | jq -r '.data.port // empty' 2>/dev/null || true)
+  echo "${TW_HA_URL:-http://homeassistant:${port:-8123}}"
+}
+tell_ready() {
+  local url i code
+  url="$(ha_url)/_my_redirect/config_flow_start?domain=thuiswatts"
+  for i in $(seq 1 120); do # up to 10 minutes
+    code=$(curl -sS -o /dev/null -w '%{http_code}' --max-time 5 "$url" 2>/dev/null || true)
+    if [ "$code" = "200" ]; then
+      if ! ha_knows_it; then
+        log "Home Assistant draait, maar kent de koppeling nog niet. Herstart je systeem zelf."
+        return 0
+      fi
+      curl -sS -o /dev/null --max-time 20 -X POST -H "Content-Type: application/json" \
+        -d "{\"versie\":\"${BUNDLED:-}\"}" "$SERVER/api/assistent/ha/integratie/klaar" || true
+      log "Home Assistant is klaar. In de Thuiswatts-app staat Koppel nu klaar."
+      return 0
+    fi
+    sleep 5
+  done
+  log "Home Assistant was na 10 minuten nog niet klaar. Koppel staat in de app straks toch klaar."
+}
+
 BUNDLED=$(version_of "$BUNDLE")
 INSTALLED=$(version_of "$TARGET")
 log "Thuiswatts-koppeling: in deze add-on versie ${BUNDLED:-?}, op je systeem versie ${INSTALLED:-geen}."
@@ -63,12 +92,14 @@ if [ -n "$BUNDLED" ] && [ "$INSTALLED" = "$BUNDLED" ]; then
   if ha_knows_it; then
     log "De koppeling staat er al en je systeem kent hem. Ik doe niets."
     stop_for_good
+    tell_ready
     log "Klaar. Kies in de Thuiswatts-app Koppel."
     exit 0
   fi
   restart_once "$BUNDLED" || { stop_for_good; exit 1; }
   stop_for_good
-  log "Klaar. Na de herstart kies je in de Thuiswatts-app Koppel."
+  tell_ready
+  log "Klaar. Kies in de Thuiswatts-app Koppel."
   exit 0
 fi
 
@@ -102,5 +133,6 @@ log "De koppeling staat klaar."
 log "Stap 3 van 3: herstarten."
 restart_once "${BUNDLED:-onbekend}" || { stop_for_good; exit 1; }
 stop_for_good
-log "Klaar. Na de herstart kies je in de Thuiswatts-app Koppel."
+tell_ready
+log "Klaar. Kies in de Thuiswatts-app Koppel."
 exit 0

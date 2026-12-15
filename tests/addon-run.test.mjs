@@ -17,7 +17,7 @@ const VERSIE = JSON.parse(readFileSync(join(BUNDLE, 'manifest.json'), 'utf8')).v
 
 /** A Supervisor that counts what the add-on asks. kent: 'ja' | 'nee' | 'fout'; herstart: http code. */
 async function stub({ kent = 'ja', herstart = 200, kentNaHerstart = true } = {}) {
-  const tel = { backup: 0, herstart: 0, opties: [] };
+  const tel = { backup: 0, herstart: 0, opties: [], klaar: [] };
   let weet = kent;
   const srv = createServer((req, res) => {
     let body = '';
@@ -27,6 +27,9 @@ async function stub({ kent = 'ja', herstart = 200, kentNaHerstart = true } = {})
       if (req.method === 'POST' && req.url === '/backups/new/partial') { tel.backup += 1; return json(200, { result: 'ok', data: { slug: `b${tel.backup}` } }); }
       if (req.method === 'POST' && req.url === '/core/restart') { tel.herstart += 1; if (herstart === 200 && kentNaHerstart) weet = 'ja'; return json(herstart, { result: herstart === 200 ? 'ok' : 'error' }); }
       if (req.method === 'POST' && req.url === '/addons/self/options') { tel.opties.push(JSON.parse(body)); return json(200, { result: 'ok' }); }
+      if (req.method === 'GET' && req.url === '/core/info') return json(200, { result: 'ok', data: { port: 8123 } });
+      if (req.method === 'GET' && req.url.startsWith('/ha/_my_redirect/config_flow_start')) { res.writeHead(200); return res.end('<html>'); }
+      if (req.method === 'POST' && req.url === '/server/api/assistent/ha/integratie/klaar') { tel.klaar.push(JSON.parse(body)); return json(200, { ok: true }); }
       if (req.method === 'GET' && req.url === '/core/api/config/config_entries/flow_handlers') {
         if (weet === 'fout') return json(502, { message: 'bad gateway' });
         return json(200, weet === 'ja' ? ['hue', 'thuiswatts'] : ['hue']);
@@ -52,7 +55,7 @@ function huis(versieOpDisk) {
 }
 
 const start = (h, s) => new Promise((ok) => execFile('bash', [RUN], {
-  env: { PATH: process.env.PATH, TW_CONFIG_DIR: h.config, TW_DATA_DIR: h.data, TW_BUNDLE: BUNDLE, TW_SUPERVISOR: s.url, SUPERVISOR_TOKEN: 't' },
+  env: { PATH: process.env.PATH, TW_CONFIG_DIR: h.config, TW_DATA_DIR: h.data, TW_BUNDLE: BUNDLE, TW_SUPERVISOR: s.url, TW_HA_URL: `${s.url}/ha`, TW_SERVER: `${s.url}/server`, SUPERVISOR_TOKEN: 't' },
 }, (err, stdout) => ok({ code: err ? err.code : 0, uit: stdout })));
 const opDisk = (h) => JSON.parse(readFileSync(join(h.config, 'custom_components/thuiswatts/manifest.json'), 'utf8')).version;
 
@@ -67,6 +70,7 @@ test('nieuw huis: een back-up, een herstart, daarna start-bij-opstarten uit; een
     assert.equal(r.code, 0);
     assert.deepEqual([s.tel.backup, s.tel.herstart], [1, 1], r.uit);
     assert.match(r.uit, /Ik doe niets/);
+    assert.deepEqual(s.tel.klaar, [{ versie: VERSIE }, { versie: VERSIE }], 'na elke goede start één keer: HA is klaar');
   } finally { s.dicht(); }
 });
 
@@ -77,6 +81,7 @@ test('Joosts geval: een oudere versie, vier keer gestart: een back-up en een her
     assert.equal(opDisk(h), VERSIE);
     assert.deepEqual([s.tel.backup, s.tel.herstart], [1, 1]);
     assert.equal(s.tel.opties.length, 4);
+    assert.equal(s.tel.klaar.length, 4);
   } finally { s.dicht(); }
 });
 
@@ -114,6 +119,7 @@ test('herstart mislukt: Fout, en een volgende start herstart niet nog eens voor 
     assert.equal(r.code, 0);
     assert.deepEqual([s.tel.backup, s.tel.herstart], [1, 1], r.uit);
     assert.match(r.uit, /niet nog eens/);
+    assert.equal(s.tel.klaar.length, 0, 'geen klaar-melding: HA kent de koppeling niet');
   } finally { s.dicht(); }
 });
 
