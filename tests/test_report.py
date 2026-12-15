@@ -148,3 +148,37 @@ assert api.aanzetten_refusal(ENTS["update.core"])
 import json  # noqa: E402
 json.dumps(report)  # enums must be plain strings
 print("ok", len(ids), "ander,", len(report["ruimtes"]), "ruimtes")
+
+# --- A strange entity or device never stops the report (P10, Dirk 15-12: "geen stomme fouten") ---
+class Boom:
+    def __get__(self, obj, objtype=None):
+        raise RuntimeError("kapot")
+
+
+class KapotState:
+    entity_id = "sensor.kapot"
+    domain = "sensor"
+    state = "1"
+    attributes = {"device_class": ["lijst"], "unit_of_measurement": 12}
+    name = Boom()
+    last_changed = NOW
+
+
+STATES.append(KapotState())
+STATES.append(st("sensor.vreemd", "x", device_class=["lijst"], unit_of_measurement={"a": 1}, state_class=5, friendly_name={"geen": "tekst"}))
+STATES.append(st("light.vreemd", "on", brightness="veel"))
+STATES.append(st("media_player.niet_json", "off", device_class=object()))
+DEVS["d_kapot"] = NS(id="d_kapot", name=object(), name_by_user=None, manufacturer=["x"], model=None, area_id=None, entry_type=None, config_entries=set(), disabled_by=None)
+report = api.build_report(hass, "0.2.6")
+json.dumps(report)
+by = {i["e"]: i for i in report["ander"]}
+assert "sensor.kapot" not in by, "an item that fails is skipped"
+assert by["sensor.vreemd"]["c"] is None and by["sensor.vreemd"]["u"] is None and by["sensor.vreemd"]["sc"] is None
+assert by["sensor.vreemd"]["n"] == "sensor.vreemd"
+assert by["media_player.niet_json"]["c"] is None
+assert next(l for l in report["lampen"] if l["e"] == "light.vreemd")["b"] is None
+assert next(a for a in report["apparaten"] if a["d"] == "d_kapot")["n"] is None
+for here in ("media_player.woonkamer", "sensor.co2", "sun.sun", "update.core"):
+    assert here in by, here
+assert len(report["apparaten"]) == 6
+print("ok vreemde items overgeslagen of opgeschoond,", len(report["ander"]), "ander")
