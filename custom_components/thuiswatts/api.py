@@ -83,6 +83,18 @@ class _LoggedOut(Exception):
     """The server answered 401: the resident has to log in again."""
 
 
+class _ServerStatus(Exception):
+    """The poll itself got another error status (413, 422, 5xx...): never a login problem, so try again later.
+
+    DIR-2067-6 (Joost, 15-12): our proxy answered 413 to a report over 64 KB, and the plain 4xx was taken for a
+    refused login: polling stopped and HA asked to log in again, so his house went dark until he acted.
+    """
+
+    def __init__(self, status: int) -> None:
+        super().__init__(f"status {status}")
+        self.status = status
+
+
 # --- The report --------------------------------------------------------------
 
 
@@ -632,9 +644,12 @@ class Connection:
                 # The token refresh failed for good; the helper started reauth.
                 _LOGGER.warning("Thuiswatts login expired; polling stopped")
                 return
+            except _ServerStatus as err:
+                await self._retry_later(str(err))
+                continue
             except ClientResponseError as err:
                 if 400 <= err.status < 500 and err.status != 429:
-                    # Older HA: a refused token refresh arrives as a plain 4xx.
+                    # Older HA: a refused token refresh arrives as a plain 4xx (only the refresh raises this now).
                     _LOGGER.warning("Thuiswatts login refused; polling stopped")
                     self.entry.async_start_reauth(self.hass)
                     return
@@ -740,7 +755,8 @@ class Connection:
         ) as resp:
             if resp.status == 401:
                 raise _LoggedOut
-            resp.raise_for_status()
+            if resp.status >= 400:
+                raise _ServerStatus(resp.status)
             data = await resp.json(content_type=None)
         if not isinstance(data, dict) or not isinstance(data.get("opdrachten", []), list):
             raise ValueError("unexpected answer")
