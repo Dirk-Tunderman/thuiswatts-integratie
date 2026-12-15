@@ -33,6 +33,7 @@ from homeassistant.helpers.event import async_call_later
 from homeassistant.helpers.icon import async_get_icons
 
 from .bijwerken import find_addon, update_and_start
+from .lezen import enable_default_off
 from .machine import OPTIONS, PART_DOMAINS, is_control, machine_devices
 from .const import (
     AANZETTEN_DISABLED_BY,
@@ -560,6 +561,8 @@ class Connection:
         self._push_handle = None
         self._pushing = False
         self._push_again = False
+        # Read every value (DIR-2078-4): switch on HA's default-off sensors at start and after a new entity
+        self._lezen = True
 
     def set_remote_enabled(self, enabled: bool) -> None:
         """Called by the switch."""
@@ -576,11 +579,18 @@ class Connection:
 
         self.entry.async_on_unload(self.hass.bus.async_listen(EVENT_STATE_CHANGED, self._on_state_changed))
         self.entry.async_on_unload(self._cancel_push)
+        self.entry.async_on_unload(self.hass.bus.async_listen(er.EVENT_ENTITY_REGISTRY_UPDATED, self._on_entity_registry))
 
         while True:
             if not self.remote_enabled:
                 await asyncio.sleep(IDLE_CHECK)
                 continue
+            if self._lezen:
+                self._lezen = False
+                try:
+                    enable_default_off(self.hass)
+                except Exception:  # noqa: BLE001 - reading more never stops the loop
+                    _LOGGER.exception("Thuiswatts could not switch on the default-off values")
             try:
                 commands = await self._poll()
             except _LoggedOut:
@@ -612,6 +622,12 @@ class Connection:
                 self._failing = False
             for command in commands[:MAX_COMMANDS]:
                 await self._execute(command)
+
+    @callback
+    def _on_entity_registry(self, event: Event) -> None:
+        """A new entity (a new device, or a new value of one): read it too (DIR-2078-4)."""
+        if event.data.get("action") == "create":
+            self._lezen = True
 
     # --- A report on a change (DIR-2069) ---------------------------------------
 
