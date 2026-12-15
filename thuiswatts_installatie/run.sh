@@ -13,7 +13,14 @@ CONFIG_DIR="${TW_CONFIG_DIR:-/homeassistant}"
 SUPERVISOR="${TW_SUPERVISOR:-http://supervisor}"
 DATA_DIR="${TW_DATA_DIR:-/data}"
 BUNDLE="${TW_BUNDLE:-/thuiswatts/custom_components/thuiswatts}"
-SERVER="${TW_SERVER:-https://app.thuiswatts.nl}"
+# The server the integration talks to: the same test hook it reads (`thuiswatts:` / `server:` in configuration.yaml,
+# only on a test HA), else the real one.
+hook_server() {
+  awk '/^thuiswatts:/{t=1;next} t&&/^[^ \t#]/{t=0} t&&/^[ \t]+server:/{sub(/^[ \t]+server:[ \t]*/,"");gsub(/["'"'"' \t]/,"");print;exit}' \
+    "$CONFIG_DIR/configuration.yaml" 2>/dev/null || true
+}
+SERVER="${TW_SERVER:-$(hook_server)}"
+SERVER="${SERVER:-https://app.thuiswatts.nl}"
 
 TARGET="$CONFIG_DIR/custom_components/thuiswatts"
 MARK="$DATA_DIR/herstart-versie"
