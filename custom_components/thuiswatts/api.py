@@ -8,6 +8,7 @@ long poll; the server never connects to Home Assistant and never gets an HA toke
 from __future__ import annotations
 
 import asyncio
+import json
 from contextlib import suppress
 import logging
 from typing import Any
@@ -74,15 +75,60 @@ class _LoggedOut(Exception):
 # --- The report --------------------------------------------------------------
 
 
+def _text(value: Any) -> str | None:
+    """A plain string, else None: an integration may put anything in an attribute."""
+    return value if isinstance(value, str) else None
+
+
+def _number(value: Any) -> int | float | None:
+    """A plain number, else None (a bool is not a number here)."""
+    return value if isinstance(value, (int, float)) and not isinstance(value, bool) else None
+
+
 def _sensor_rank(state: State) -> int | None:
     """Return 0 for energy sensors, 1 for the other allowed sensors, else None."""
-    device_class = state.attributes.get("device_class")
-    unit = state.attributes.get("unit_of_measurement")
+    device_class = _text(state.attributes.get("device_class"))
+    unit = _text(state.attributes.get("unit_of_measurement"))
     if device_class in ENERGY_DEVICE_CLASSES or unit in ENERGY_UNITS:
         return 0
     if device_class in OTHER_SENSOR_DEVICE_CLASSES or unit in OTHER_SENSOR_UNITS:
         return 1
     return None
+
+
+def _all_devices(devices: Any) -> list[Any]:
+    """Every device entry of the registry, on old and new Home Assistant alike.
+
+    New HA iterates `devices.devices` as entries (the mapping use is deprecated),
+    old HA iterates it as ids.
+    """
+    found = []
+    for item in devices.devices:
+        device = devices.async_get(item) if isinstance(item, str) else item
+        if device is not None:
+            found.append(device)
+    return found
+
+
+def _config_entry_of(device: Any) -> str | None:
+    """The device's config entry: config_entry_id on new HA, the older fields before."""
+    for name in ("config_entry_id", "primary_config_entry"):
+        value = getattr(device, name, None)
+        if isinstance(value, str):
+            return value
+    return next(iter(getattr(device, "config_entries", None) or ()), None)
+
+
+def _safe(make: Any, what: Any) -> dict[str, Any] | None:
+    """One item of the report, or None: an item that fails or does not fit in JSON is
+    skipped, so one strange device or entity never stops the report of the house."""
+    try:
+        item = make(what)
+        json.dumps(item)
+    except Exception as err:  # noqa: BLE001 - any failure skips this one item only
+        _LOGGER.debug("Thuiswatts skipped %s in the report (%s)", getattr(what, "entity_id", None) or getattr(what, "id", "?"), type(err).__name__)
+        return None
+    return item
 
 
 def build_report(hass: HomeAssistant, version: str) -> dict[str, Any]:
@@ -100,12 +146,12 @@ def build_report(hass: HomeAssistant, version: str) -> dict[str, Any]:
         area = areas.async_get_area(area_id) if area_id else None
         return {
             "e": state.entity_id,
-            "s": state.state,
-            "n": state.name,
-            "k": area.name if area else None,
+            "s": _text(state.state),
+            "n": _text(state.name) or state.entity_id,
+            "k": _text(area.name) if area else None,
             "a": area_id,
-            "f": device.manufacturer if device else None,
-            "m": device.model if device else None,
+            "f": _text(device.manufacturer) if device else None,
+            "m": _text(device.model) if device else None,
             "i": entry.platform if entry else None,
             "d": device.id if device else None,
         }
@@ -114,23 +160,27 @@ def build_report(hass: HomeAssistant, version: str) -> dict[str, Any]:
         entry = entities.async_get(state.entity_id)
         return entry is not None and entry.platform == DOMAIN
 
+    def lamp_item(state: State) -> dict[str, Any]:
+        item = common(state)
+        item["b"] = _number(state.attributes.get("brightness"))
+        return item
+
     lampen = []
     for state in hass.states.async_all("light"):
         if is_ours(state):
             continue
-        item = common(state)
-        item["b"] = state.attributes.get("brightness")
-        lampen.append(item)
+        if (item := _safe(lamp_item, state)) is not None:
+            lampen.append(item)
 
     def view_item(state: State) -> dict[str, Any]:
         """A view-only item: the common fields plus the extras of report v3."""
         entry = entities.async_get(state.entity_id)
         device = devices.async_get(entry.device_id) if entry and entry.device_id else None
         item = common(state)
-        item["c"] = state.attributes.get("device_class")
-        item["u"] = state.attributes.get("unit_of_measurement")
-        item["sc"] = state.attributes.get("state_class")
-        item["dn"] = (device.name_by_user or device.name) if device else None
+        item["c"] = _text(state.attributes.get("device_class"))
+        item["u"] = _text(state.attributes.get("unit_of_measurement"))
+        item["sc"] = _text(state.attributes.get("state_class"))
+        item["dn"] = _text(device.name_by_user or device.name) if device else None
         item["ec"] = _plain(entry.entity_category) if entry else None
         item["dt"] = _plain(device.entry_type) if device else None
         item["lu"] = state.last_changed.isoformat() if state.last_changed else None
@@ -144,7 +194,11 @@ def build_report(hass: HomeAssistant, version: str) -> dict[str, Any]:
 
     # The parts of a washing machine or dryer (DIR-2065) go first: a few per machine,
     # and the app needs all of them to show the time left.
-    machines = machine_devices(hass)
+    try:
+        machines = machine_devices(hass)
+    except Exception as err:  # noqa: BLE001 - no machine parts rather than no report
+        _LOGGER.debug("Thuiswatts could not find the machines (%s)", type(err).__name__)
+        machines = {}
     parts: list[State] = []
     if machines:
         for state in hass.states.async_all(sorted(PART_DOMAINS)):
@@ -154,23 +208,31 @@ def build_report(hass: HomeAssistant, version: str) -> dict[str, Any]:
     part_ids = {state.entity_id for state in parts}
 
     ander = []
-    for state in parts:
-        if state.domain in REFUSED_DOMAINS or is_ours(state):
-            continue
+    def part_item(state: State) -> dict[str, Any]:
         entry = entities.async_get(state.entity_id)
         item = view_item(state)
         options = state.attributes.get("options")
         if isinstance(options, list):
             item["o"] = [o for o in options if isinstance(o, str)][:40]
-        item["t"] = entry.translation_key if entry else None
+        item["t"] = _text(entry.translation_key) if entry else None
         item["w"] = True
-        ander.append(item)
+        return item
+
+    for state in parts:
+        if state.domain in REFUSED_DOMAINS or is_ours(state):
+            continue
+        if (item := _safe(part_item, state)) is not None:
+            ander.append(item)
 
     # Energy sensors, other ranked sensors, the old view-only domains, then
     # everything else: without category, diagnostic, config. The cap drops the end.
     ranked: list[tuple[int, State]] = []
     for state in hass.states.async_all("sensor"):
-        if (rank := _sensor_rank(state)) is not None:
+        try:
+            rank = _sensor_rank(state)
+        except Exception:  # noqa: BLE001 - a strange sensor goes with the rest
+            rank = None
+        if rank is not None:
             ranked.append((rank, state))
     ranked.sort(key=lambda pair: pair[0])
     candidates = [state for _, state in ranked]
@@ -178,10 +240,13 @@ def build_report(hass: HomeAssistant, version: str) -> dict[str, Any]:
     taken = part_ids | {state.entity_id for state in candidates}
     rest: dict[int, list[State]] = {0: [], 1: [], 2: []}
     for state in hass.states.async_all():
-        if state.entity_id in taken or state.domain == COMMAND_DOMAIN or not visible(state):
+        try:
+            if state.entity_id in taken or state.domain == COMMAND_DOMAIN or not visible(state):
+                continue
+            entry = entities.async_get(state.entity_id)
+            category = _plain(entry.entity_category) if entry else None
+        except Exception:  # noqa: BLE001 - never stop on one entity
             continue
-        entry = entities.async_get(state.entity_id)
-        category = _plain(entry.entity_category) if entry else None
         rest[{None: 0, "diagnostic": 1}.get(category, 2)].append(state)
     for group in (0, 1, 2):
         candidates += sorted(rest[group], key=lambda st: st.entity_id)
@@ -191,51 +256,68 @@ def build_report(hass: HomeAssistant, version: str) -> dict[str, Any]:
             break
         if state.entity_id in part_ids or not visible(state):
             continue
-        ander.append(view_item(state))
+        if (item := _safe(view_item, state)) is not None:
+            ander.append(item)
 
-    ruimtes = []
     floors = fr.async_get(hass)
-    for area in list(areas.async_list_areas())[:MAX_RUIMTES]:
+
+    def ruimte(area: Any) -> dict[str, Any]:
         floor = floors.async_get_floor(area.floor_id) if getattr(area, "floor_id", None) else None
-        ruimtes.append({
+        return {
             "a": area.id,
-            "n": area.name,
-            "f": floor.name if floor else None,
-            "fl": floor.level if floor else None,
-        })
+            "n": _text(area.name),
+            "f": _text(floor.name) if floor else None,
+            "fl": floor.level if floor and isinstance(floor.level, int) else None,
+        }
+
+    ruimtes = [r for area in list(areas.async_list_areas())[:MAX_RUIMTES] if (r := _safe(ruimte, area)) is not None]
 
     # Every device of the registry, and the entities Home Assistant has switched off or hidden (DIR-2078).
-    apparaten = []
-    for device in list(devices.devices.values())[:MAX_APPARATEN]:
-        config_id = device.primary_config_entry or next(iter(device.config_entries), None)
+    def apparaat(device: Any) -> dict[str, Any]:
+        config_id = _config_entry_of(device)
         config = hass.config_entries.async_get_entry(config_id) if config_id else None
-        apparaten.append({
+        return {
             "d": device.id,
-            "n": device.name_by_user or device.name,
-            "f": device.manufacturer,
-            "m": device.model,
+            "n": _text(device.name_by_user or device.name),
+            "f": _text(device.manufacturer),
+            "m": _text(device.model),
             "dt": _plain(device.entry_type),
             "a": device.area_id,
             "i": config.domain if config else None,
             "dis": _plain(device.disabled_by),
-        })
+        }
+
+    try:
+        alle_apparaten = _all_devices(devices)
+    except Exception as err:  # noqa: BLE001 - the report goes without the device list
+        _LOGGER.debug("Thuiswatts could not list the devices (%s)", type(err).__name__)
+        alle_apparaten = []
+    apparaten = [a for device in alle_apparaten[:MAX_APPARATEN] if (a := _safe(apparaat, device)) is not None]
+
+    def uit_item(entry: Any) -> dict[str, Any]:
+        return {
+            "e": entry.entity_id,
+            "n": _text(entry.name or entry.original_name),
+            "d": entry.device_id,
+            "i": entry.platform,
+            "c": _text(_plain(entry.original_device_class)),
+            "u": _text(entry.unit_of_measurement),
+            "ec": _plain(entry.entity_category),
+            "x": _plain(entry.disabled_by),
+            "h": _plain(entry.hidden_by),
+        }
+
     uitgezet = []
     for entry in list(entities.entities.values()):
         if len(uitgezet) >= MAX_UITGEZET:
             break
-        if entry.domain in REFUSED_DOMAINS or not (entry.disabled_by or entry.hidden_by):
+        try:
+            if entry.domain in REFUSED_DOMAINS or not (entry.disabled_by or entry.hidden_by):
+                continue
+        except Exception:  # noqa: BLE001 - never stop on one entity
             continue
-        uitgezet.append({
-            "e": entry.entity_id,
-            "n": entry.name or entry.original_name,
-            "d": entry.device_id,
-            "i": entry.platform,
-            "c": entry.original_device_class,
-            "u": entry.unit_of_measurement,
-            "ec": _plain(entry.entity_category),
-            "x": _plain(entry.disabled_by),
-            "h": _plain(entry.hidden_by),
-        })
+        if (item := _safe(uit_item, entry)) is not None:
+            uitgezet.append(item)
 
     return {
         "versie": REPORT_VERSION,
