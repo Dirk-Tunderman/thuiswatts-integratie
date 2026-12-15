@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import re
 from contextlib import suppress
 import logging
 from typing import Any
@@ -28,6 +29,7 @@ from homeassistant.helpers import (
 from homeassistant.helpers.aiohttp_client import async_get_clientsession
 from homeassistant.helpers.config_entry_oauth2_flow import OAuth2Session
 from homeassistant.helpers.event import async_call_later
+from homeassistant.helpers.icon import async_get_icons
 
 from .bijwerken import find_addon, update_and_start
 from .machine import OPTIONS, PART_DOMAINS, is_control, machine_devices
@@ -131,8 +133,77 @@ def _safe(make: Any, what: Any) -> dict[str, Any] | None:
     return item
 
 
-def build_report(hass: HomeAssistant, version: str) -> dict[str, Any]:
-    """Build the report from the current states; called fresh for every poll."""
+_ICON = re.compile(r"^mdi:[a-z0-9-]{1,64}$")
+
+
+def _icon_of(spec: Any, state: str | None) -> str | None:
+    """The icon of one icons.json entry: its icon for this state, else its default."""
+    if not isinstance(spec, dict):
+        return None
+    by_state = spec.get("state")
+    if state is not None and isinstance(by_state, dict) and isinstance(by_state.get(state), str):
+        return by_state[state]
+    return spec.get("default") if isinstance(spec.get("default"), str) else None
+
+
+def entity_icon(entry: Any, state: State | None, icons: dict[str, Any] | None) -> str | None:
+    """The icon Home Assistant shows for an entity (DIR-2078-3), as its own frontend picks it:
+    the icon the user set, the entity's own icon, the icon of its integration's translation key,
+    else the icon of its domain and device class. Only mdi:<name>; anything else is None."""
+    icons = icons or {}
+    attrs = getattr(state, "attributes", None) or {}
+    value = state.state if state is not None else None
+    domain = (state.domain if state is not None else getattr(entry, "domain", None)) or ""
+    found = [getattr(entry, "icon", None), attrs.get("icon"), getattr(entry, "original_icon", None)]
+    platform, key = getattr(entry, "platform", None), getattr(entry, "translation_key", None)
+    if platform and key:
+        found.append(_icon_of(icons.get("entity", {}).get(platform, {}).get(domain, {}).get(key), value))
+    component = icons.get("component", {}).get(domain, {})
+    if isinstance(component, dict):
+        device_class = attrs.get("device_class") or _plain(getattr(entry, "original_device_class", None))
+        if isinstance(device_class, str):
+            found.append(_icon_of(component.get(device_class), value))
+        found.append(_icon_of(component.get("_"), value))
+    return next((i for i in found if isinstance(i, str) and _ICON.match(i)), None)
+
+
+_NO_ICONS: set[str] = set()  # integrations whose icons could not be read (gone, broken): not asked again
+
+
+async def _icons(hass: HomeAssistant, category: str, components: set[str]) -> dict[str, Any]:
+    """async_get_icons for every component it can read: one that fails (a removed custom
+    integration whose entities are still in the registry) is skipped, never all of them."""
+    components = components - _NO_ICONS
+    try:
+        return await async_get_icons(hass, category, integrations=components)
+    except Exception:  # noqa: BLE001 - find the one that fails
+        found: dict[str, Any] = {}
+        for component in components:
+            try:
+                found.update(await async_get_icons(hass, category, integrations={component}))
+            except Exception:  # noqa: BLE001
+                _NO_ICONS.add(component)
+        return found
+
+
+async def report_icons(hass: HomeAssistant) -> dict[str, Any]:
+    """The icons.json of every integration and domain in the house (cached by HA itself);
+    empty when HA cannot give them: the report then goes without icons."""
+    try:
+        entities = er.async_get(hass)
+        platforms = {e.platform for e in entities.entities.values() if e.platform}
+        domains = {s.domain for s in hass.states.async_all()} | {e.domain for e in entities.entities.values()}
+        return {"entity": await _icons(hass, "entity", platforms), "component": await _icons(hass, "entity_component", domains)}
+    except Exception as err:  # noqa: BLE001 - icons are an extra, never a reason to skip a report
+        _LOGGER.debug("Thuiswatts could not read the icons (%s)", type(err).__name__)
+        return {}
+
+
+def build_report(hass: HomeAssistant, version: str, icons: dict[str, Any] | None = None) -> dict[str, Any]:
+    """Build the report from the current states; called fresh for every poll.
+
+    icons: from report_icons; each view-only item and each switched-off entity gets its icon.
+    """
     entities = er.async_get(hass)
     devices = dr.async_get(hass)
     areas = ar.async_get(hass)
@@ -184,6 +255,7 @@ def build_report(hass: HomeAssistant, version: str) -> dict[str, Any]:
         item["ec"] = _plain(entry.entity_category) if entry else None
         item["dt"] = _plain(device.entry_type) if device else None
         item["lu"] = state.last_changed.isoformat() if state.last_changed else None
+        item["ic"] = entity_icon(entry, state, icons)
         return item
 
     def visible(state: State) -> bool:
@@ -305,6 +377,7 @@ def build_report(hass: HomeAssistant, version: str) -> dict[str, Any]:
             "ec": _plain(entry.entity_category),
             "x": _plain(entry.disabled_by),
             "h": _plain(entry.hidden_by),
+            "ic": entity_icon(entry, None, icons),
         }
 
     uitgezet = []
@@ -550,7 +623,7 @@ class Connection:
         direct: a report on a change; the server answers at once instead of holding it.
         """
         await self.session.async_ensure_token_valid()
-        body = build_report(self.hass, self.version)
+        body = build_report(self.hass, self.version, await report_icons(self.hass))
         if direct:
             body["direct"] = True
         async with self._http.post(

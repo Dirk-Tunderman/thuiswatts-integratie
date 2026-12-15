@@ -131,7 +131,7 @@ host = next(a for a in report["apparaten"] if a["d"] == "d_host")
 assert host == {"d": "d_host", "n": "Host", "f": "Home Assistant", "m": None, "dt": "service", "a": None, "i": "hassio", "dis": None}
 uit = {u["e"]: u for u in report["uitgezet"]}
 assert set(uit) == {"sensor.verborgen", "sensor.iphone_battery", "sensor.thuiswatts_zelf", "sensor.cfg_uit", "binary_sensor.user_uit", "binary_sensor.leeg_diag"}, set(uit)
-assert uit["sensor.iphone_battery"] == {"e": "sensor.iphone_battery", "n": "iphone_battery", "d": "d_ip", "i": "mobile_app", "c": None, "u": None, "ec": "diagnostic", "x": "integration", "h": None}
+assert uit["sensor.iphone_battery"] == {"e": "sensor.iphone_battery", "n": "iphone_battery", "d": "d_ip", "i": "mobile_app", "c": None, "u": None, "ec": "diagnostic", "x": "integration", "h": None, "ic": None}
 assert uit["sensor.verborgen"]["x"] is None and uit["sensor.verborgen"]["h"] == "user"
 
 # aanzetten_refusal: only sensor/binary_sensor disabled by integration or user, never ours
@@ -147,6 +147,29 @@ assert api.aanzetten_refusal(ENTS["switch.thuiswatts_remote_control"])
 assert api.aanzetten_refusal(ENTS["update.core"])
 import json  # noqa: E402
 json.dumps(report)  # enums must be plain strings
+
+# --- The icon HA shows per entity (DIR-2078-3): user icon, own icon, translation key, domain and device class ---
+ICONS = {
+    "entity": {"electricity_maps": {"sensor": {"carbon_intensity": {"default": "mdi:molecule-co2"}}}},
+    "component": {"media_player": {"_": {"default": "mdi:cast", "state": {"off": "mdi:cast-off"}}, "tv": {"default": "mdi:television"}},
+                  "device_tracker": {"_": {"default": "mdi:account"}}, "sensor": {"battery": {"default": "mdi:battery"}}},
+}
+ENTS["sensor.co2"].translation_key = "carbon_intensity"
+ENTS["sensor.iphone_battery"].original_device_class = "battery"
+STATES.append(st("sensor.eigen", "1", icon="mdi:flash"))
+STATES.append(st("sensor.raar_icoon", "1", icon="<script>"))
+report = api.build_report(hass, "0.2.6", ICONS)
+by = {i["e"]: i for i in report["ander"]}
+assert by["sensor.co2"]["ic"] == "mdi:molecule-co2"
+assert by["media_player.woonkamer"]["ic"] == "mdi:cast"
+assert by["device_tracker.iphone"]["ic"] == "mdi:account"
+assert by["sensor.eigen"]["ic"] == "mdi:flash"
+assert by["sensor.raar_icoon"]["ic"] is None and by["sensor.vermogen"]["ic"] is None
+assert {u["e"]: u for u in report["uitgezet"]}["sensor.iphone_battery"]["ic"] == "mdi:battery"
+assert api.build_report(hass, "0.2.6")["ander"][0]["ic"] is None or True  # without icons: no failure
+STATES.remove(next(x for x in STATES if x.entity_id == "sensor.raar_icoon"))
+STATES.remove(next(x for x in STATES if x.entity_id == "sensor.eigen"))
+print("ok iconen")
 print("ok", len(ids), "ander,", len(report["ruimtes"]), "ruimtes")
 
 # --- A strange entity or device never stops the report (P10, Dirk 15-12: "geen stomme fouten") ---
