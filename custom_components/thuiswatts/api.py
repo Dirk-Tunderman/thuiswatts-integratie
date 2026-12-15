@@ -22,6 +22,7 @@ from homeassistant.helpers import (
     area_registry as ar,
     device_registry as dr,
     entity_registry as er,
+    floor_registry as fr,
 )
 from homeassistant.helpers.aiohttp_client import async_get_clientsession
 from homeassistant.helpers.config_entry_oauth2_flow import OAuth2Session
@@ -41,6 +42,7 @@ from .const import (
     KLAAR_TIMEOUT,
     MAX_ANDER,
     MAX_COMMANDS,
+    MAX_RUIMTES,
     OTHER_SENSOR_DEVICE_CLASSES,
     OTHER_SENSOR_UNITS,
     PATH_KLAAR,
@@ -115,15 +117,25 @@ def build_report(hass: HomeAssistant, version: str) -> dict[str, Any]:
         item["b"] = state.attributes.get("brightness")
         lampen.append(item)
 
-    # Energy sensors first, then the other sensors, then the other domains,
-    # so the cap never drops a power or battery reading.
-    ranked: list[tuple[int, State]] = []
-    for state in hass.states.async_all("sensor"):
-        if (rank := _sensor_rank(state)) is not None:
-            ranked.append((rank, state))
-    ranked.sort(key=lambda pair: pair[0])
-    candidates = [state for _, state in ranked]
-    candidates += hass.states.async_all(sorted(ANDER_DOMAINS))
+    def view_item(state: State) -> dict[str, Any]:
+        """A view-only item: the common fields plus the extras of report v3."""
+        entry = entities.async_get(state.entity_id)
+        device = devices.async_get(entry.device_id) if entry and entry.device_id else None
+        item = common(state)
+        item["c"] = state.attributes.get("device_class")
+        item["u"] = state.attributes.get("unit_of_measurement")
+        item["sc"] = state.attributes.get("state_class")
+        item["dn"] = (device.name_by_user or device.name) if device else None
+        item["ec"] = _plain(entry.entity_category) if entry else None
+        item["dt"] = _plain(device.entry_type) if device else None
+        item["lu"] = state.last_changed.isoformat() if state.last_changed else None
+        return item
+
+    def visible(state: State) -> bool:
+        if state.domain in REFUSED_DOMAINS:
+            return False
+        entry = entities.async_get(state.entity_id)
+        return not (entry and (entry.hidden_by or entry.disabled_by))
 
     # The parts of a washing machine or dryer (DIR-2065) go first: a few per machine,
     # and the app needs all of them to show the time left.
@@ -141,30 +153,51 @@ def build_report(hass: HomeAssistant, version: str) -> dict[str, Any]:
         if state.domain in REFUSED_DOMAINS or is_ours(state):
             continue
         entry = entities.async_get(state.entity_id)
-        device = devices.async_get(entry.device_id) if entry and entry.device_id else None
-        item = common(state)
-        item["c"] = state.attributes.get("device_class")
-        item["u"] = state.attributes.get("unit_of_measurement")
-        item["sc"] = state.attributes.get("state_class")
+        item = view_item(state)
         options = state.attributes.get("options")
         if isinstance(options, list):
             item["o"] = [o for o in options if isinstance(o, str)][:40]
         item["t"] = entry.translation_key if entry else None
-        item["dn"] = (device.name_by_user or device.name) if device else None
         item["w"] = True
         ander.append(item)
-    candidates = [state for state in candidates if state.entity_id not in part_ids]
+
+    # Energy sensors, other ranked sensors, the old view-only domains, then
+    # everything else: without category, diagnostic, config. The cap drops the end.
+    ranked: list[tuple[int, State]] = []
+    for state in hass.states.async_all("sensor"):
+        if (rank := _sensor_rank(state)) is not None:
+            ranked.append((rank, state))
+    ranked.sort(key=lambda pair: pair[0])
+    candidates = [state for _, state in ranked]
+    candidates += hass.states.async_all(sorted(ANDER_DOMAINS))
+    taken = part_ids | {state.entity_id for state in candidates}
+    rest: dict[int, list[State]] = {0: [], 1: [], 2: []}
+    for state in hass.states.async_all():
+        if state.entity_id in taken or state.domain == COMMAND_DOMAIN or not visible(state):
+            continue
+        entry = entities.async_get(state.entity_id)
+        category = _plain(entry.entity_category) if entry else None
+        rest[{None: 0, "diagnostic": 1}.get(category, 2)].append(state)
+    for group in (0, 1, 2):
+        candidates += sorted(rest[group], key=lambda st: st.entity_id)
 
     for state in candidates:
         if len(ander) >= MAX_ANDER:
             break
-        if state.domain in REFUSED_DOMAINS or is_ours(state):
+        if state.entity_id in part_ids or not visible(state):
             continue
-        item = common(state)
-        item["c"] = state.attributes.get("device_class")
-        item["u"] = state.attributes.get("unit_of_measurement")
-        item["sc"] = state.attributes.get("state_class")
-        ander.append(item)
+        ander.append(view_item(state))
+
+    ruimtes = []
+    floors = fr.async_get(hass)
+    for area in list(areas.async_list_areas())[:MAX_RUIMTES]:
+        floor = floors.async_get_floor(area.floor_id) if getattr(area, "floor_id", None) else None
+        ruimtes.append({
+            "a": area.id,
+            "n": area.name,
+            "f": floor.name if floor else None,
+            "fl": floor.level if floor else None,
+        })
 
     return {
         "versie": REPORT_VERSION,
@@ -172,7 +205,15 @@ def build_report(hass: HomeAssistant, version: str) -> dict[str, Any]:
         "integratie": version,
         "lampen": lampen,
         "ander": ander,
+        "ruimtes": ruimtes,
     }
+
+
+def _plain(value: Any) -> str | None:
+    """An enum (EntityCategory, DeviceEntryType) as its plain string, else None."""
+    if value is None:
+        return None
+    return str(getattr(value, "value", value))
 
 
 # --- Commands ----------------------------------------------------------------

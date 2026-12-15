@@ -1,0 +1,118 @@
+"""Offline test of build_report (report v3). Run with the HA venv python:
+~/.local/share/thuiswatts/ha-2026.12.2/venv/bin/python tests/test_report.py
+No Home Assistant instance is started; hass, states and registries are stubs.
+"""
+import os
+import sys
+from datetime import datetime, timezone
+from types import SimpleNamespace as NS
+
+sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
+
+from homeassistant.const import EntityCategory  # noqa: E402
+from homeassistant.helpers.device_registry import DeviceEntryType  # noqa: E402
+
+from custom_components.thuiswatts import api  # noqa: E402
+
+NOW = datetime(2026, 12, 15, 10, 0, tzinfo=timezone.utc)
+
+
+def st(entity_id, state="on", **attrs):
+    attrs.setdefault("friendly_name", entity_id)
+    return NS(entity_id=entity_id, domain=entity_id.split(".")[0], state=state,
+              name=attrs["friendly_name"], attributes=attrs, last_changed=NOW)
+
+
+def ent(entity_id, platform, device_id=None, category=None, area_id=None, hidden=None, disabled=None):
+    return NS(entity_id=entity_id, platform=platform, device_id=device_id, area_id=area_id,
+              entity_category=category, hidden_by=hidden, disabled_by=disabled, translation_key=None)
+
+
+STATES = [
+    st("light.lamp", "on", brightness=100),
+    st("lock.voordeur", "locked"),
+    st("alarm_control_panel.alarm", "disarmed"),
+    st("camera.tuin", "idle"),
+    st("media_player.woonkamer", "idle"),
+    st("sensor.co2", "120", unit_of_measurement="gCO2eq/kWh"),
+    st("sensor.vermogen", "5", device_class="power", unit_of_measurement="W"),
+    st("sensor.verborgen", "1", unit_of_measurement="gCO2eq/kWh"),
+    st("sensor.sun_next_dawn", "2026-12-16T07:00:00+00:00", device_class="timestamp"),
+    st("device_tracker.iphone", "unknown"),
+    st("sun.sun", "below_horizon"),
+    st("todo.shopping_list", "0"),
+    st("update.core", "off"),
+    st("switch.thuiswatts_remote_control", "on"),
+    st("binary_sensor.leeg_diag", "off"),
+]
+ENTS = {
+    "light.lamp": ent("light.lamp", "hue"),
+    "media_player.woonkamer": ent("media_player.woonkamer", "cast", "d_cast"),
+    "sensor.co2": ent("sensor.co2", "electricity_maps", "d_em", area_id="a_meter"),
+    "sensor.verborgen": ent("sensor.verborgen", "x", hidden="user"),
+    "sensor.sun_next_dawn": ent("sensor.sun_next_dawn", "sun", "d_sun", EntityCategory.DIAGNOSTIC),
+    "device_tracker.iphone": ent("device_tracker.iphone", "mobile_app", "d_ip", EntityCategory.DIAGNOSTIC),
+    "update.core": ent("update.core", "hassio", None, EntityCategory.CONFIG),
+    "switch.thuiswatts_remote_control": ent("switch.thuiswatts_remote_control", "thuiswatts", None, EntityCategory.CONFIG),
+    "binary_sensor.leeg_diag": ent("binary_sensor.leeg_diag", "x", None, disabled="user"),
+}
+DEVS = {
+    "d_cast": NS(id="d_cast", name="Woonkamer", name_by_user=None, manufacturer="Google Inc.", model="Chromecast", area_id=None, entry_type=None),
+    "d_em": NS(id="d_em", name="Electricity Maps", name_by_user="EM", manufacturer="EM", model="x", area_id=None, entry_type=DeviceEntryType.SERVICE),
+    "d_sun": NS(id="d_sun", name="Sun", name_by_user=None, manufacturer=None, model=None, area_id=None, entry_type=DeviceEntryType.SERVICE),
+    "d_ip": NS(id="d_ip", name="iPhone van Dirk", name_by_user=None, manufacturer="Apple", model="iPhone15,2", area_id=None, entry_type=None),
+}
+AREAS = {
+    "a_meter": NS(id="a_meter", name="Meterkast", floor_id=None),
+    "a_zolder": NS(id="a_zolder", name="Zolder", floor_id="f1"),
+    "a_leeg": NS(id="a_leeg", name="Leeg", floor_id=None),
+}
+FLOORS = {"f1": NS(floor_id="f1", name="Begane grond", level=0)}
+
+
+class States:
+    def async_all(self, domains=None):
+        if domains is None:
+            return list(STATES)
+        if isinstance(domains, str):
+            domains = [domains]
+        return [s for s in STATES if s.domain in domains]
+
+
+hass = NS(states=States())
+api.er = NS(async_get=lambda h: NS(async_get=ENTS.get))
+api.dr = NS(async_get=lambda h: NS(async_get=DEVS.get))
+api.ar = NS(async_get=lambda h: NS(async_get_area=AREAS.get, async_list_areas=lambda: list(AREAS.values())))
+api.fr = NS(async_get=lambda h: NS(async_get_floor=FLOORS.get))
+api.machine_devices = lambda h: {}
+
+report = api.build_report(hass, "0.2.4")
+ids = [i["e"] for i in report["ander"]]
+by = {i["e"]: i for i in report["ander"]}
+
+assert report["versie"] == 3
+assert [l["e"] for l in report["lampen"]] == ["light.lamp"]
+for gone in ("light.lamp", "lock.voordeur", "alarm_control_panel.alarm", "camera.tuin", "sensor.verborgen", "binary_sensor.leeg_diag"):
+    assert gone not in ids, gone
+for here in ("media_player.woonkamer", "sensor.co2", "sensor.sun_next_dawn", "device_tracker.iphone",
+             "sun.sun", "todo.shopping_list", "update.core", "switch.thuiswatts_remote_control"):
+    assert here in ids, here
+    for key in ("e", "s", "n", "k", "a", "f", "m", "i", "d", "c", "u", "sc", "dn", "ec", "dt", "lu"):
+        assert key in by[here], (here, key)
+assert by["update.core"]["ec"] == "config" and by["device_tracker.iphone"]["ec"] == "diagnostic"
+assert by["sensor.co2"]["dt"] == "service" and by["sensor.co2"]["dn"] == "EM" and by["sensor.co2"]["k"] == "Meterkast"
+assert by["sun.sun"]["dn"] is None and by["sun.sun"]["ec"] is None and by["sun.sun"]["lu"] == NOW.isoformat()
+assert by["media_player.woonkamer"]["dn"] == "Woonkamer" and by["media_player.woonkamer"]["f"] == "Google Inc."
+# order: ranked sensor, old domains, then none-category, diagnostic, config last
+# energy sensor, old domains (media_player, our switch), then no category, diagnostic, config last
+assert ids.index("sensor.vermogen") < ids.index("media_player.woonkamer") < ids.index("sun.sun")
+assert ids.index("switch.thuiswatts_remote_control") < ids.index("sun.sun")
+assert ids.index("sensor.co2") < ids.index("device_tracker.iphone") < ids.index("update.core")
+assert ids[-1] == "update.core"
+assert {r["n"] for r in report["ruimtes"]} == {"Meterkast", "Zolder", "Leeg"}
+zolder = next(r for r in report["ruimtes"] if r["a"] == "a_zolder")
+assert zolder == {"a": "a_zolder", "n": "Zolder", "f": "Begane grond", "fl": 0}
+assert next(r for r in report["ruimtes"] if r["a"] == "a_leeg")["f"] is None
+import json  # noqa: E402
+json.dumps(report)  # enums must be plain strings
+print("ok", len(ids), "ander,", len(report["ruimtes"]), "ruimtes")

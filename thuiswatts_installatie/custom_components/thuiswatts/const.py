@@ -15,7 +15,7 @@ PATH_TOKEN = "/api/assistent/ha/oauth/token"
 PATH_OPHALEN = "/api/assistent/ha/ophalen"
 PATH_KLAAR = "/api/assistent/ha/klaar"
 
-REPORT_VERSION = 2
+REPORT_VERSION = 3
 POLL_TIMEOUT = 40  # seconds; the server holds a request up to 25 s
 RETRY_DELAY = 20  # seconds after a network error, 5xx or bad JSON
 IDLE_CHECK = 5  # seconds between checks while the off-switch is off
@@ -25,7 +25,8 @@ PUSH_TIMEOUT = 10  # seconds for a report sent on a change; the server answers i
 # not after the long poll's 25 s. Sensors are left to the long poll: a power reading changes every few seconds.
 PUSH_DOMAINS = frozenset({"light", "switch", "media_player", "vacuum", "cover", "fan", "climate", "select"})
 MAX_COMMANDS = 10  # per response
-MAX_ANDER = 300  # view-only items per report
+MAX_RUIMTES = 100  # areas per report
+MAX_ANDER = 500  # view-only items per report
 SERVICE_TIMEOUT = 10  # seconds for one light service call
 STATE_WAIT = 3  # seconds to wait for the light to reach the expected state
 KLAAR_TIMEOUT = 10  # seconds for the answer to the server
