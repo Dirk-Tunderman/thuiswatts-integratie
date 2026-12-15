@@ -35,6 +35,7 @@ from homeassistant.helpers.icon import async_get_icons
 from .bijwerken import find_addon, update_and_start
 from .lezen import enable_default_off
 from .machine import OPTIONS, PART_DOMAINS, is_control, machine_devices
+from .media import EXPECTED as MEDIA_EXPECTED, MEDIA_DOMAIN, MEDIA_WAIT, media_refusal, volume_level
 from .const import (
     AANZETTEN_DISABLED_BY,
     AANZETTEN_DOMAINS,
@@ -492,13 +493,14 @@ def aanzetten_refusal(entry: Any) -> str | None:
 
 
 def refusal_reason(
-    hass: HomeAssistant, entity_id: Any, service: Any, option: Any = None
+    hass: HomeAssistant, entity_id: Any, service: Any, option: Any = None, volume: Any = None
 ) -> str | None:
     """Return why a command is refused, or None when it may run.
 
     The refusal set comes first and does not depend on what the server sends.
     Lights: on, off, toggle. A washing machine or dryer (DIR-2065): its own
-    select to run, pause or stop, or its start/pause/stop button; nothing else.
+    select to run, pause or stop, or its start/pause/stop button. A media
+    player (DIR-2082): on, off, pause, play, volume (media.py); nothing else.
     """
     if not isinstance(entity_id, str) or "." not in entity_id:
         return "no valid entity_id"
@@ -515,6 +517,8 @@ def refusal_reason(
         if domain == "select" and option not in (hass.states.get(entity_id).attributes.get("options") or []):
             return "this machine has no such option"
         return None
+    if domain == MEDIA_DOMAIN:
+        return media_refusal(hass, entity_id, service, volume)
     if domain != COMMAND_DOMAIN:
         return f"domain {domain} is not a light"
     if hass.states.get(entity_id) is None:
@@ -734,7 +738,7 @@ class Connection:
         if not self.remote_enabled:
             reason: str | None = "remote control is switched off"
         else:
-            reason = refusal_reason(self.hass, entity_id, service, option)
+            reason = refusal_reason(self.hass, entity_id, service, option, command.get("volume"))
         if reason is not None:
             # Never call a service, and never report the state of a refused entity.
             _LOGGER.warning(
@@ -747,6 +751,9 @@ class Connection:
         domain = entity_id.split(".", 1)[0]
         if domain in MACHINE_SERVICES:
             await self._execute_machine(command_id, entity_id, domain, option)
+            return
+        if domain == MEDIA_DOMAIN:
+            await self._execute_media(command_id, entity_id, service, command.get("volume"))
             return
 
         data: dict[str, Any] = {"entity_id": entity_id}
@@ -871,11 +878,49 @@ class Connection:
             command_id, state.state if state else None, None, refused=failed
         )
 
+    async def _execute_media(
+        self, command_id: str, entity_id: str, service: str, volume: Any
+    ) -> None:
+        """Switch a media player on or off, pause, play or set its volume (DIR-2082); report what HA says then."""
+        data: dict[str, Any] = {"entity_id": entity_id}
+        if service == "volume_set":
+            data["volume_level"] = volume_level(volume)
+        failed = False
+        try:
+            async with asyncio.timeout(SERVICE_TIMEOUT):
+                await self.hass.services.async_call(MEDIA_DOMAIN, service, data, blocking=True)
+        except Exception as err:  # noqa: BLE001 - any failure is reported as refused
+            _LOGGER.warning("Thuiswatts command %s for %s failed: %s", command_id, entity_id, err)
+            failed = True
+
+        def reached() -> bool:
+            state = self.hass.states.get(entity_id)
+            if state is None or state.state not in MEDIA_EXPECTED[service]:
+                return False
+            return service != "volume_set" or state.attributes.get("volume_level") == data["volume_level"]
+
+        if not failed:
+            for _ in range(int(MEDIA_WAIT / 0.2)):
+                if reached():
+                    break
+                await asyncio.sleep(0.2)
+        state = self.hass.states.get(entity_id)
+        level = state.attributes.get("volume_level") if state else None
+        await self._report_done(
+            command_id,
+            state.state if state else None,
+            None,
+            refused=failed,
+            volume=level if isinstance(level, (int, float)) and not isinstance(level, bool) else None,
+        )
+
     async def _report_done(
-        self, command_id: str, staat: str | None, brightness: Any, *, refused: bool
+        self, command_id: str, staat: str | None, brightness: Any, *, refused: bool, volume: float | None = None
     ) -> None:
         """POST the outcome of one command; a failure here is only logged."""
         body = {"id": command_id, "staat": staat, "b": brightness, "geweigerd": refused}
+        if volume is not None:
+            body["volume"] = volume
         try:
             async with self._http.post(
                 f"{self.server}{PATH_KLAAR}",

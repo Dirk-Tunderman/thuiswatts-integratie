@@ -1,7 +1,7 @@
-"""Thuiswatts: show the house in the Thuiswatts app, switch lights on request.
+"""Thuiswatts: show the house in the Thuiswatts app, switch lights and media players on request.
 
 The integration only talks outbound to the Thuiswatts server. It reports the
-devices of the house and runs light commands; locks, alarm panels and cameras
+devices of the house and runs light and media player commands; locks, alarm panels and cameras
 are refused here, whatever the server sends (see api.refusal_reason).
 """
 

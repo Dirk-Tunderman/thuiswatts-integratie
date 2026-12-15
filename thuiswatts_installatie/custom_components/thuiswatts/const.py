@@ -37,7 +37,8 @@ SERVICE_TIMEOUT = 10  # seconds for one light service call
 STATE_WAIT = 3  # seconds to wait for the light to reach the expected state
 KLAAR_TIMEOUT = 10  # seconds for the answer to the server
 
-# Commands: lights only. The refusal set is checked first, whatever the server sends.
+# Commands: lights, a washing machine or dryer (machine.py), a media player (media.py, DIR-2082). The refusal set is
+# checked first, whatever the server sends.
 REFUSED_DOMAINS = frozenset({"lock", "alarm_control_panel", "camera"})
 COMMAND_DOMAIN = "light"
 COMMAND_SERVICES = frozenset({"turn_on", "turn_off", "toggle"})
