@@ -6,8 +6,9 @@ Deze integratie verbindt je eigen huis met de Thuiswatts-app.
 
 - **Lampen op afstand.** De Thuiswatts-app kan je lampen aan- en uitzetten en dimmen.
 - **Wasmachine en droger.** De app ziet wat hij doet, hoe lang hij nog bezig is en wanneer hij klaar is. Op jouw verzoek kan de app hem starten, pauzeren of stoppen. Meer niet: geen programma, temperatuur of centrifuge.
-- **De rest alleen zien.** Schakelaars, mediaspelers, stofzuigers, klimaat, zonwering, ventilatoren en meters voor stroom, energie, batterij, temperatuur en vochtigheid zie je in de app. Bedienen kan daar niet.
-- **Nooit sloten, alarm of camera's.** Die stuurt de integratie niet door en voert ze niet uit, wat de server ook vraagt.
+- **Elk bedienbaar apparaat (vanaf 0.3.0).** Schakelaars, mediaspelers, stofzuigers, klimaat, zonwering, kranen, ventilatoren, luchtbevochtigers, boilers, maaiers, keuzelijsten, getallen, knoppen, scènes en scripts bedien je in de app met de knoppen die Home Assistant er zelf voor heeft. De integratie toetst elke opdracht opnieuw tegen wat het apparaat kan en zijn grenzen van dat moment.
+- **Meters alleen zien.** Stroom, energie, batterij, temperatuur en vochtigheid zie je in de app.
+- **Nooit sloten, alarm, camera's, sirenes of updates.** Ook niets op een apparaat met een slot, alarm of camera (de robotstofzuiger zelf uitgezonderd), geen scène die zoiets noemt, en geen script dat zoiets noemt, een ander script of een automatisering aanroept of niet te lezen is. Die voert de integratie niet uit, wat de server ook vraagt.
 
 De integratie belt zelf naar Thuiswatts. Er gaat geen poort open en Thuiswatts krijgt geen toegang tot je systeem.
 
@@ -25,11 +26,11 @@ Daarna kies je **Inloggen met Thuiswatts**. Je hoeft geen code over te typen.
 Bij elke vraag om werk stuurt de integratie een overzicht van:
 
 - elke lamp: naam, aan of uit, helderheid, de kamer, merk en model van het apparaat, en welke integratie het levert;
-- de apparaten die je alleen ziet (zie boven): dezelfde gegevens, plus het soort meting, de eenheid en de soort telling;
+- de overige apparaten: dezelfde gegevens, plus het soort meting, de eenheid en de soort telling; van een bedienbaar apparaat ook wat het kan (supported_features) en de keuzes en grenzen die de knoppen nodig hebben;
 - van een wasmachine of droger: de stand, de eindtijd, de voortgang, het programma als hij dat meldt, en de keuzes van zijn eigen bediening;
 - de versie van deze integratie.
 
-Na een opdracht meldt de integratie of het gelukt is en hoe de lamp nu staat.
+Na een opdracht meldt de integratie of het gelukt is en hoe het apparaat nu staat.
 
 ## Uitzetten
 

@@ -1,8 +1,10 @@
-"""Thuiswatts: show the house in the Thuiswatts app, switch lights and media players on request.
+"""Thuiswatts: show the house in the Thuiswatts app, and control its devices on request.
 
 The integration only talks outbound to the Thuiswatts server. It reports the
-devices of the house and runs light and media player commands; locks, alarm panels and cameras
-are refused here, whatever the server sends (see api.refusal_reason).
+devices of the house and runs commands: lights, machines and media players (the
+older commands), and from 0.3.0 any controllable device by the table in
+bediening.py. Locks, alarm panels, cameras, sirens and updates are refused here,
+whatever the server sends (see api.refusal_reason and bediening.bedien_refusal).
 """
 
 from __future__ import annotations

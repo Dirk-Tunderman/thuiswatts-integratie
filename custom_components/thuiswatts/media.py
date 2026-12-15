@@ -13,9 +13,9 @@ from __future__ import annotations
 from typing import Any
 
 from homeassistant.core import HomeAssistant
-from homeassistant.helpers import entity_registry as er
+from homeassistant.helpers import entity_registry as er  # noqa: F401 - the module bediening reads; tests stub it here
 
-from .const import REFUSED_DOMAINS
+from .bediening import _on_security_device  # one check for every command (DIR-2082-2)
 
 MEDIA_DOMAIN = "media_player"
 MEDIA_SERVICES = frozenset({"turn_on", "turn_off", "media_pause", "media_play", "volume_set"})
@@ -44,18 +44,6 @@ def volume_level(value: Any) -> float | None:
     if level != level or level < 0 or level > 1:  # NaN or out of range
         return None
     return round(level, 2)
-
-
-def _on_security_device(hass: HomeAssistant, entity_id: str) -> bool:
-    """Whether the player shares its device with a lock, alarm panel or camera."""
-    registry = er.async_get(hass)
-    entry = registry.async_get(entity_id)
-    if entry is None or entry.device_id is None:
-        return False
-    return any(
-        e.domain in REFUSED_DOMAINS
-        for e in er.async_entries_for_device(registry, entry.device_id, include_disabled_entities=True)
-    )
 
 
 def media_refusal(hass: HomeAssistant, entity_id: str, service: Any, volume: Any) -> str | None:

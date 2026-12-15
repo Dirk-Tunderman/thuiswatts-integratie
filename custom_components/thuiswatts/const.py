@@ -23,7 +23,11 @@ PUSH_DELAY = 1.0  # seconds after a change before the report goes out (several c
 PUSH_TIMEOUT = 10  # seconds for a report sent on a change; the server answers it at once
 # A change of state in these domains is reported at once (DIR-2069): a wall switch shows in the app within seconds,
 # not after the long poll's 25 s. Sensors are left to the long poll: a power reading changes every few seconds.
-PUSH_DOMAINS = frozenset({"light", "switch", "media_player", "vacuum", "cover", "fan", "climate", "select"})
+# From 0.3.0 (DIR-2082-2) also every table domain whose state changes on a command (bediening.py).
+PUSH_DOMAINS = frozenset({
+    "light", "switch", "media_player", "vacuum", "cover", "fan", "climate", "select",
+    "humidifier", "water_heater", "number", "input_boolean", "input_number", "input_select", "valve", "lawn_mower",
+})
 MAX_COMMANDS = 10  # per response
 MAX_RUIMTES = 100  # areas per report
 MAX_APPARATEN = 200  # devices per report
@@ -37,8 +41,9 @@ SERVICE_TIMEOUT = 10  # seconds for one light service call
 STATE_WAIT = 3  # seconds to wait for the light to reach the expected state
 KLAAR_TIMEOUT = 10  # seconds for the answer to the server
 
-# Commands: lights, a washing machine or dryer (machine.py), a media player (media.py, DIR-2082). The refusal set is
-# checked first, whatever the server sends.
+# Commands: lights, a washing machine or dryer (machine.py), a media player (media.py, DIR-2082), and from 0.3.0 any
+# controllable device through the table in bediening.py (which adds siren and update to the never-domains). The
+# refusal set is checked first, whatever the server sends.
 REFUSED_DOMAINS = frozenset({"lock", "alarm_control_panel", "camera"})
 COMMAND_DOMAIN = "light"
 COMMAND_SERVICES = frozenset({"turn_on", "turn_off", "toggle"})

@@ -1,5 +1,6 @@
-"""Talk to the Thuiswatts server: report the house, run light commands, and
-start, pause or stop a washing machine or dryer (DIR-2065).
+"""Talk to the Thuiswatts server: report the house, run light commands,
+start, pause or stop a washing machine or dryer (DIR-2065), and from 0.3.0 run
+a "bedien" command on any controllable device (bediening.py, DIR-2082-2).
 
 Everything here is outbound. The integration asks our server for work with a
 long poll; the server never connects to Home Assistant and never gets an HA token.
@@ -32,6 +33,7 @@ from homeassistant.helpers.config_entry_oauth2_flow import OAuth2Session
 from homeassistant.helpers.event import async_call_later
 from homeassistant.helpers.icon import async_get_icons
 
+from .bediening import BEDIEN_WAIT, COMMAND_BEDIEN, TABLE_DOMAINS, bedien_refusal, confirmation, report_fields
 from .bijwerken import find_addon, update_and_start
 from .lezen import enable_default_off
 from .machine import OPTIONS, PART_DOMAINS, is_control, machine_devices
@@ -284,6 +286,7 @@ def build_report(hass: HomeAssistant, version: str, icons: dict[str, Any] | None
     def lamp_item(state: State) -> dict[str, Any]:
         item = common(state)
         item["b"] = _number(state.attributes.get("brightness"))
+        item.update(report_fields(state))
         return item
 
     lampen = []
@@ -308,6 +311,9 @@ def build_report(hass: HomeAssistant, version: str, icons: dict[str, Any] | None
         item["ic"] = entity_icon(entry, state, icons)
         item["lw"] = state.last_updated.isoformat() if getattr(state, "last_updated", None) else None
         item["at"] = _attributes(state)
+        if state.domain in TABLE_DOMAINS:
+            # what its controls need (DIR-2082-2): never trimmed by the budget below, only "at" is
+            item.update(report_fields(state))
         return item
 
     def visible(state: State) -> bool:
@@ -720,7 +726,7 @@ class Connection:
         return data.get("opdrachten", [])
 
     async def _execute(self, command: Any) -> None:
-        """Run one light command, or refuse it; then tell the server."""
+        """Run one command (bedien, or the older light, machine and media commands), or refuse it; then tell the server."""
         if not isinstance(command, dict) or not isinstance(command.get("id"), str):
             _LOGGER.warning("Thuiswatts sent a command without an id; ignored")
             return
@@ -729,6 +735,9 @@ class Connection:
         service = command.get("service")
 
         option = command.get("optie")
+        if command.get("type") == COMMAND_BEDIEN:
+            await self._execute_bedien(command_id, entity_id, service, command.get("data", {}))
+            return
         if command.get("type") == COMMAND_AANZETTEN:
             await self._execute_aanzetten(command_id, entity_id)
             return
@@ -914,13 +923,61 @@ class Connection:
             volume=level if isinstance(level, (int, float)) and not isinstance(level, bool) else None,
         )
 
+    async def _execute_bedien(self, command_id: str, entity_id: Any, service: Any, data: Any) -> None:
+        """Any controllable device (DIR-2082-2): the table checked again here, the service, then what HA shows."""
+        if not self.remote_enabled:
+            reason: str | None = "remote control is switched off"
+        else:
+            try:
+                reason = bedien_refusal(self.hass, entity_id, service, data)
+            except Exception:  # noqa: BLE001 - what cannot be checked is refused; the loop never dies on it
+                _LOGGER.exception("Thuiswatts could not check command %s", command_id)
+                reason = "could not be checked"
+        if reason is not None:
+            # Never call a service, and never report the state of a refused entity.
+            _LOGGER.warning("Refused Thuiswatts command %s for %s (%s): %s", command_id, entity_id, service, reason)
+            await self._report_done(command_id, None, None, refused=True)
+            return
+        domain = entity_id.split(".", 1)[0]
+        reached = confirmation(domain, service, data)
+        failed = False
+        try:
+            async with asyncio.timeout(SERVICE_TIMEOUT):
+                await self.hass.services.async_call(domain, service, {**data, "entity_id": entity_id}, blocking=True)
+        except Exception as err:  # noqa: BLE001 - any failure is reported as refused
+            _LOGGER.warning("Thuiswatts command %s for %s failed: %s", command_id, entity_id, err)
+            failed = True
+        if not failed and reached is not None:
+            for _ in range(int(BEDIEN_WAIT / 0.2)):
+                state = self.hass.states.get(entity_id)
+                if state is not None and reached(state):
+                    break
+                await asyncio.sleep(0.2)
+        state = self.hass.states.get(entity_id)
+        await self._report_done(
+            command_id,
+            state.state if state else None,
+            _number(state.attributes.get("brightness")) if state and domain == COMMAND_DOMAIN else None,
+            refused=failed,
+            ba=report_fields(state)["ba"] if state else None,
+        )
+
     async def _report_done(
-        self, command_id: str, staat: str | None, brightness: Any, *, refused: bool, volume: float | None = None
+        self,
+        command_id: str,
+        staat: str | None,
+        brightness: Any,
+        *,
+        refused: bool,
+        volume: float | None = None,
+        ba: dict[str, Any] | None = None,
     ) -> None:
         """POST the outcome of one command; a failure here is only logged."""
         body = {"id": command_id, "staat": staat, "b": brightness, "geweigerd": refused}
         if volume is not None:
             body["volume"] = volume
+        if ba is not None:
+            body["ba"] = ba
         try:
             async with self._http.post(
                 f"{self.server}{PATH_KLAAR}",

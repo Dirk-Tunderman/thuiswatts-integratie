@@ -224,3 +224,24 @@ for here in ("media_player.woonkamer", "sensor.co2", "sun.sun", "update.core"):
     assert here in by, here
 assert len(report["apparaten"]) == 6
 print("ok vreemde items overgeslagen of opgeschoond,", len(report["ander"]), "ander")
+
+# --- sf and ba (DIR-2082-2, integration 0.3.0): on every lamp and every item of a table domain; never trimmed ---
+STATES.append(st("climate.kamer", "heat", supported_features=1, temperature=20, min_temp=7, max_temp=30,
+                 hvac_modes=["off", "heat"], current_temperature=19.5, eigen_veld="x"))
+report = api.build_report(hass, "0.3.0")
+lamp = next(l for l in report["lampen"] if l["e"] == "light.lamp")
+assert lamp["sf"] is None and lamp["ba"] == {"brightness": 100}, lamp
+by = {i["e"]: i for i in report["ander"]}
+kamer = {"temperature": 20, "min_temp": 7, "max_temp": 30, "hvac_modes": ["off", "heat"], "current_temperature": 19.5}
+assert by["climate.kamer"]["sf"] == 1 and by["climate.kamer"]["ba"] == kamer, by["climate.kamer"]
+assert by["media_player.woonkamer"]["sf"] is None and by["media_player.woonkamer"]["ba"] == {}
+for plain in ("sensor.co2", "update.core", "sun.sun"):
+    assert "sf" not in by[plain] and "ba" not in by[plain], plain
+api.REPORT_BUDGET = 200
+report = api.build_report(hass, "0.3.0")
+by = {i["e"]: i for i in report["ander"]}
+assert all(i.get("at") is None for i in report["ander"])
+assert by["climate.kamer"]["ba"] == kamer, "ba never goes under the budget"
+api.REPORT_BUDGET = 140_000
+json.dumps(report)
+print("ok sf en ba in het rapport")
