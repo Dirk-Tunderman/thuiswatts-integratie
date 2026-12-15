@@ -38,10 +38,14 @@ from .bijwerken import find_addon, update_and_start
 from .lezen import enable_default_off
 from .machine import OPTIONS, PART_DOMAINS, is_control, machine_devices
 from .media import EXPECTED as MEDIA_EXPECTED, MEDIA_DOMAIN, MEDIA_WAIT, media_refusal, volume_level
+from .samsung.manager import SamsungManager
+from .samsung.client import SamsungError
 from .const import (
     AANZETTEN_DISABLED_BY,
     AANZETTEN_DOMAINS,
     COMMAND_AANZETTEN,
+    COMMAND_SAMSUNG,
+    SAMSUNG_ACTIONS,
     ANDER_DOMAINS,
     MACHINE_SERVICES,
     COMMAND_DOMAIN,
@@ -251,10 +255,16 @@ async def report_icons(hass: HomeAssistant) -> dict[str, Any]:
         return {}
 
 
-def build_report(hass: HomeAssistant, version: str, icons: dict[str, Any] | None = None) -> dict[str, Any]:
+def build_report(
+    hass: HomeAssistant,
+    version: str,
+    icons: dict[str, Any] | None = None,
+    samsung: dict[str, Any] | None = None,
+) -> dict[str, Any]:
     """Build the report from the current states; called fresh for every poll.
 
     icons: from report_icons; each view-only item and each switched-off entity gets its icon.
+    samsung: the local Samsung washers/dryers the manager found (DIR-2075), or None.
     """
     entities = er.async_get(hass)
     devices = dr.async_get(hass)
@@ -459,7 +469,7 @@ def build_report(hass: HomeAssistant, version: str, icons: dict[str, Any] | None
             size -= len(json.dumps(item["at"])) + 8
             item["at"] = None
 
-    return {
+    report = {
         "versie": REPORT_VERSION,
         "bron": "integratie",
         "integratie": version,
@@ -469,6 +479,9 @@ def build_report(hass: HomeAssistant, version: str, icons: dict[str, Any] | None
         "apparaten": apparaten,
         "uitgezet": uitgezet,
     }
+    if samsung is not None:
+        report["samsung"] = samsung
+    return report
 
 
 def _plain(value: Any) -> str | None:
@@ -573,10 +586,14 @@ class Connection:
         self._push_again = False
         # Read every value (DIR-2078-4): switch on HA's default-off sensors at start and after a new entity
         self._lezen = True
+        # Samsung washers/dryers over the local network (DIR-2075): a background job finds and
+        # reads them; build_report sends its snapshot. No network while the off-switch is off.
+        self.samsung = SamsungManager(hass)
 
     def set_remote_enabled(self, enabled: bool) -> None:
         """Called by the switch."""
         self.remote_enabled = enabled
+        self.samsung.set_enabled(enabled)
         self.switch_ready.set()
 
     async def async_run(self) -> None:
@@ -590,6 +607,10 @@ class Connection:
         self.entry.async_on_unload(self.hass.bus.async_listen(EVENT_STATE_CHANGED, self._on_state_changed))
         self.entry.async_on_unload(self._cancel_push)
         self.entry.async_on_unload(self.hass.bus.async_listen(er.EVENT_ENTITY_REGISTRY_UPDATED, self._on_entity_registry))
+        # Find and read the house's local Samsung laundry alongside the poll (cancelled on unload).
+        self.entry.async_create_background_task(
+            self.hass, self.samsung.async_run(), f"{DOMAIN} samsung {self.entry.entry_id}"
+        )
 
         while True:
             if not self.remote_enabled:
@@ -708,7 +729,7 @@ class Connection:
         direct: a report on a change; the server answers at once instead of holding it.
         """
         await self.session.async_ensure_token_valid()
-        body = build_report(self.hass, self.version, await report_icons(self.hass))
+        body = build_report(self.hass, self.version, await report_icons(self.hass), self.samsung.report())
         if direct:
             body["direct"] = True
         async with self._http.post(
@@ -740,6 +761,9 @@ class Connection:
             return
         if command.get("type") == COMMAND_AANZETTEN:
             await self._execute_aanzetten(command_id, entity_id)
+            return
+        if command.get("type") == COMMAND_SAMSUNG:
+            await self._execute_samsung(command_id, command.get("machine"), command.get("actie"))
             return
         if service == SERVICE_UPDATE and entity_id is None:
             await self._execute_update(command_id)
@@ -852,6 +876,35 @@ class Connection:
                 _LOGGER.warning("Thuiswatts update failed: %s", err)
 
         self.hass.async_create_background_task(run(), "thuiswatts_bijwerken")
+
+    async def _execute_samsung(self, command_id: str, machine: Any, actie: Any) -> None:
+        """Start, pause or stop a local Samsung washer/dryer (DIR-2075).
+
+        The allowlist (three actions) is the first guard; the client checks Smart
+        Control as the second. A refusal or no answer is reported as refused.
+        """
+        if not self.remote_enabled:
+            reason = "remote control is switched off"
+        elif not isinstance(machine, str) or not machine:
+            reason = "no machine id"
+        elif actie not in SAMSUNG_ACTIONS:
+            reason = f"action {actie!r} not allowed"
+        else:
+            reason = None
+        if reason is not None:
+            _LOGGER.warning("Refused Thuiswatts samsung %s (%s): %s", command_id, machine, reason)
+            await self._report_done(command_id, None, None, refused=True)
+            return
+        try:
+            state = await self.samsung.control(machine, actie)
+            staat = state.get("fase") or ("gepauzeerd" if state.get("gepauzeerd") else "ok")
+            await self._report_done(command_id, staat, None, refused=False)
+        except SamsungError as err:
+            _LOGGER.warning("Thuiswatts samsung %s for %s refused: %s", command_id, machine, err.reason)
+            await self._report_done(command_id, None, None, refused=True)
+        except Exception as err:  # noqa: BLE001 - any failure is reported as refused
+            _LOGGER.warning("Thuiswatts samsung %s for %s failed: %s", command_id, machine, type(err).__name__)
+            await self._report_done(command_id, None, None, refused=True)
 
     async def _execute_machine(
         self, command_id: str, entity_id: str, domain: str, option: Any

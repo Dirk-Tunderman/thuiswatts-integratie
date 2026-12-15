@@ -1,0 +1,145 @@
+"""Keep the house's Samsung washers and dryers in view, over the local network.
+
+Our own code (P8). A background job on the connection discovers the machines
+(no IP from the resident), reads each one, and keeps a small snapshot that
+build_report sends as the "samsung" field. It also runs one kind of command:
+start, pause or stop, through the machine's own operating state, after the
+server's allowlist and only while Smart Control is on. Reading never changes
+the machine; the three commands are the only writes, each on the resident's tap.
+"""
+
+from __future__ import annotations
+
+import asyncio
+from contextlib import suppress
+import logging
+import time
+from typing import Any
+
+from homeassistant.core import HomeAssistant
+
+from . import discovery
+from .certificate import Identity
+from .client import ACTIONS, SamsungClient, SamsungError
+
+_LOGGER = logging.getLogger(__name__)
+
+REFRESH_SECONDS = 60  # between full reads of the machines
+CONNECT_TIMEOUT = 20  # a whole read of one machine
+MAX_MACHINES = 8
+
+
+class SamsungManager:
+    """Discovers, reads and (on request) controls the house's Samsung laundry."""
+
+    def __init__(self, hass: HomeAssistant) -> None:
+        self.hass = hass
+        self._identity = Identity(hass)
+        self._loaded = False
+        self._snapshot: dict[str, Any] = {"gezocht": None, "machines": []}
+        self._addr: dict[str, tuple[str, int]] = {}  # machine id -> (host, port)
+        self._lock = asyncio.Lock()
+        self._enabled = True
+
+    def set_enabled(self, enabled: bool) -> None:
+        """Mirror the resident's off-switch: no network while remote control is off."""
+        self._enabled = enabled
+
+    def report(self) -> dict[str, Any] | None:
+        """The 'samsung' field for build_report, or None when nothing has been looked for yet."""
+        if self._snapshot.get("gezocht") is None:
+            return None
+        return self._snapshot
+
+    async def async_run(self) -> None:
+        """Refresh forever; one failure only waits and tries again. Cancelled on unload."""
+        while True:
+            if self._enabled:
+                with suppress(Exception):
+                    await self.async_refresh()
+            await asyncio.sleep(REFRESH_SECONDS)
+
+    async def async_refresh(self) -> None:
+        """Discover the machines and read each one into the snapshot."""
+        if not self._loaded:
+            await self._identity.async_load()
+            self._loaded = True
+        async with self._lock:
+            try:
+                devices = await discovery.discover()
+            except Exception as err:  # noqa: BLE001 - no machines rather than a crash
+                _LOGGER.debug("Samsung discovery failed (%s)", type(err).__name__)
+                devices = []
+            machines: list[dict[str, Any]] = []
+            self._addr = {}
+            for device in devices[:MAX_MACHINES]:
+                entry = await self._read_one(device["host"], device["port"])
+                machines.append(entry)
+                if entry.get("di"):
+                    self._addr[entry["di"]] = (device["host"], device["port"])
+            self._snapshot = {"gezocht": _now(), "machines": machines}
+
+    async def _read_one(self, host: str, port: int) -> dict[str, Any]:
+        """Read one machine; a refusal or no answer becomes a status, never an exception."""
+        client = SamsungClient(host, port, self._identity.context)
+        try:
+            async with asyncio.timeout(CONNECT_TIMEOUT):
+                await client.connect()
+                data = await client.read()
+            return _wire(data, client.device_type)
+        except SamsungError as err:
+            return {"s": _status_for(err.reason), "r": err.reason[:40], "k": client.device_type}
+        except (TimeoutError, OSError) as err:
+            return {"s": "onbereikbaar", "r": type(err).__name__, "k": client.device_type}
+        finally:
+            client.close()
+
+    async def control(self, machine_id: str, action: str) -> dict[str, Any]:
+        """Start, pause or stop one machine. The caller has checked the allowlist already."""
+        if action not in ACTIONS:
+            raise SamsungError("geweigerd", f"action {action!r}")
+        addr = self._addr.get(machine_id)
+        if addr is None:
+            raise SamsungError("onbereikbaar", "machine not found")
+        client = SamsungClient(addr[0], addr[1], self._identity.context)
+        try:
+            async with asyncio.timeout(CONNECT_TIMEOUT):
+                await client.connect()
+                return await client.control(action)
+        finally:
+            client.close()
+
+
+def _wire(data: dict[str, Any], kind: str | None) -> dict[str, Any]:
+    """The compact per-machine shape the server's leesSamsung reads."""
+    return {
+        "di": data.get("di"),
+        "s": data.get("status") or "onbereikbaar",
+        "r": data.get("reden"),
+        "m": data.get("model"),
+        "k": kind,
+        "p": None,
+        "n": data.get("naam"),
+        "dr": bool(data.get("draait")),
+        "pa": bool(data.get("gepauzeerd")),
+        "kl": bool(data.get("klaar")),
+        "fa": data.get("fase"),
+        "rm": data.get("resterend_min"),
+        "vg": data.get("voortgang"),
+        "af": data.get("afstand"),
+    }
+
+
+def _status_for(reason: str) -> str:
+    """A handshake alert about our certificate means the machine refuses us; map a few words."""
+    if reason in ("unknown_ca", "bad_certificate", "certificate_unknown", "unsupported_certificate", "handshake_failure", "access_denied"):
+        return "weigert"
+    if reason in ("protocol_version", "no_shared_cipher"):
+        return "oud_model"
+    if reason in ("timeout", "closed"):
+        return "onbereikbaar"
+    return "onbereikbaar"
+
+
+def _now() -> str:
+    return time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())

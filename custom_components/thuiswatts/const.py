@@ -52,6 +52,11 @@ COMMAND_SERVICES = frozenset({"turn_on", "turn_off", "toggle"})
 MACHINE_SERVICES = {"select": "select_option", "button": "press"}
 # Bijwerken (DIR-2067-2): our add-on updated and started, on a member's tap in the app (bijwerken.py).
 SERVICE_UPDATE = "bijwerken"
+# Samsung washer/dryer over the local network (DIR-2075): the machine is not an HA entity,
+# so a command names the machine by its own id and carries one of three actions. The
+# allowlist is checked first, whatever the server sends; control also needs Smart Control on.
+COMMAND_SAMSUNG = "samsung"
+SAMSUNG_ACTIONS = frozenset({"start", "pauze", "stop"})
 
 # Reported view only. Never lock, alarm_control_panel or camera.
 ANDER_DOMAINS = frozenset({"switch", "media_player", "vacuum", "climate", "cover", "fan"})
