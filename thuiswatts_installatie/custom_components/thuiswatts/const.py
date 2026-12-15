@@ -37,6 +37,8 @@ COMMAND_SERVICES = frozenset({"turn_on", "turn_off", "toggle"})
 # A washing machine or dryer (DIR-2065): its own select (run, pause, stop) or its
 # start/pause/stop button, and only on a machine machine.py recognises.
 MACHINE_SERVICES = {"select": "select_option", "button": "press"}
+# Bijwerken (DIR-2067-2): our add-on updated and started, on a member's tap in the app (bijwerken.py).
+SERVICE_UPDATE = "bijwerken"
 
 # Reported view only. Never lock, alarm_control_panel or camera.
 ANDER_DOMAINS = frozenset({"switch", "media_player", "vacuum", "climate", "cover", "fan"})

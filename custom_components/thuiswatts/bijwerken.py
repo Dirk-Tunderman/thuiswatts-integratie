@@ -1,0 +1,52 @@
+"""Bijwerken (DIR-2067-2): update this integration with one tap in the Thuiswatts app.
+
+Only on a member's tap in the app; the server sends the command "bijwerken" and
+nothing else ever does. Through Home Assistant's own add-on manager (the one
+Z-Wave JS and Matter use): the store is reloaded, our add-on is updated with a
+backup of the add-on first, and started. The add-on then backs up the
+configuration, puts the new integration in place and restarts Home Assistant.
+
+Without the Supervisor (HA Container or Core) or without our add-on (installed
+via HACS) there is nothing to update here: the command is refused.
+"""
+
+from __future__ import annotations
+
+import logging
+
+from homeassistant.core import HomeAssistant
+from homeassistant.helpers.hassio import is_hassio
+
+_LOGGER = logging.getLogger(__name__)
+
+ADDON_SUFFIX = "_thuiswatts_installatie"  # the slug is <sha1 of the repository URL, 8>_thuiswatts_installatie
+ADDON_NAME = "Thuiswatts installatie"
+
+
+async def find_addon(hass: HomeAssistant) -> str | None:
+    """The slug of our installed add-on, or None."""
+    if not is_hassio(hass):
+        return None
+    from homeassistant.components.hassio import get_supervisor_client  # noqa: PLC0415 - only with a Supervisor
+
+    for addon in await get_supervisor_client(hass).addons.list():
+        if addon.slug.endswith(ADDON_SUFFIX):
+            return addon.slug
+    return None
+
+
+async def update_and_start(hass: HomeAssistant, slug: str) -> None:
+    """Reload the store, update our add-on (backup first) and start it."""
+    from homeassistant.components.hassio import AddonManager, get_supervisor_client  # noqa: PLC0415
+
+    client = get_supervisor_client(hass)
+    await client.store.reload()
+    before = (await client.addons.addon_info(slug)).version
+    manager = AddonManager(hass, _LOGGER, ADDON_NAME, slug)
+    await manager.async_update_addon()
+    after = (await client.addons.addon_info(slug)).version
+    if after == before:
+        _LOGGER.info("Thuiswatts: no newer add-on than %s; nothing to do", before)
+        return
+    _LOGGER.info("Thuiswatts: add-on updated %s -> %s; starting it", before, after)
+    await manager.async_start_addon()

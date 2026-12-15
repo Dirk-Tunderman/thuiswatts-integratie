@@ -27,6 +27,7 @@ from homeassistant.helpers.aiohttp_client import async_get_clientsession
 from homeassistant.helpers.config_entry_oauth2_flow import OAuth2Session
 from homeassistant.helpers.event import async_call_later
 
+from .bijwerken import find_addon, update_and_start
 from .machine import OPTIONS, PART_DOMAINS, is_control, machine_devices
 from .const import (
     ANDER_DOMAINS,
@@ -52,6 +53,7 @@ from .const import (
     REPORT_VERSION,
     RETRY_DELAY,
     SERVICE_TIMEOUT,
+    SERVICE_UPDATE,
     STATE_WAIT,
 )
 
@@ -395,6 +397,9 @@ class Connection:
         service = command.get("service")
 
         option = command.get("optie")
+        if service == SERVICE_UPDATE and entity_id is None:
+            await self._execute_update(command_id)
+            return
         if not self.remote_enabled:
             reason: str | None = "remote control is switched off"
         else:
@@ -448,6 +453,32 @@ class Connection:
             state.attributes.get("brightness") if state else None,
             refused=failed,
         )
+
+    async def _execute_update(self, command_id: str) -> None:
+        """Bijwerken (DIR-2067-2): answer at once, then update our add-on and start it.
+
+        Home Assistant restarts at the end, so the answer cannot wait for it; the
+        next report carries the new version.
+        """
+        slug = None
+        if self.remote_enabled:
+            try:
+                slug = await find_addon(self.hass)
+            except Exception as err:  # noqa: BLE001 - reported as refused
+                _LOGGER.warning("Thuiswatts: could not look for the add-on: %s", err)
+        if slug is None:
+            _LOGGER.warning("Refused Thuiswatts update: %s", "remote control is switched off" if not self.remote_enabled else "no add-on (HACS or no Supervisor)")
+            await self._report_done(command_id, "geen add-on" if self.remote_enabled else None, None, refused=True)
+            return
+        await self._report_done(command_id, "bezig", None, refused=False)
+
+        async def run() -> None:
+            try:
+                await update_and_start(self.hass, slug)
+            except Exception as err:  # noqa: BLE001 - never kill the loop; HA logs it
+                _LOGGER.warning("Thuiswatts update failed: %s", err)
+
+        self.hass.async_create_background_task(run(), "thuiswatts_bijwerken")
 
     async def _execute_machine(
         self, command_id: str, entity_id: str, domain: str, option: Any
