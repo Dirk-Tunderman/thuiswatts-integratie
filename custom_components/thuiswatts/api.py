@@ -871,7 +871,7 @@ class Connection:
 
         async def run() -> None:
             try:
-                await update_and_start(self.hass, slug)
+                await update_and_start(self.hass, slug, self.version)
             except Exception as err:  # noqa: BLE001 - never kill the loop; HA logs it
                 _LOGGER.warning("Thuiswatts update failed: %s", err)
 

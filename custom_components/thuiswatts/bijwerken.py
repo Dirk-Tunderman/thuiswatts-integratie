@@ -35,8 +35,13 @@ async def find_addon(hass: HomeAssistant) -> str | None:
     return None
 
 
-async def update_and_start(hass: HomeAssistant, slug: str) -> None:
-    """Reload the store, update our add-on (backup first) and start it."""
+async def update_and_start(hass: HomeAssistant, slug: str, running: str | None = None) -> None:
+    """Reload the store, update our add-on (backup first) and start it.
+
+    Also when the add-on was already updated but never started (DIR-2067-6, Joost 15-12: the Supervisor's own
+    auto-update or its Update button brings the add-on, never a start, so Home Assistant kept running the old
+    integration): it starts whenever the add-on carries another version than the integration that runs now.
+    """
     from homeassistant.components.hassio import AddonManager, get_supervisor_client  # noqa: PLC0415
 
     client = get_supervisor_client(hass)
@@ -45,8 +50,8 @@ async def update_and_start(hass: HomeAssistant, slug: str) -> None:
     manager = AddonManager(hass, _LOGGER, ADDON_NAME, slug)
     await manager.async_update_addon()
     after = (await client.addons.addon_info(slug)).version
-    if after == before:
+    if after == before and (running is None or after == running):
         _LOGGER.info("Thuiswatts: no newer add-on than %s; nothing to do", before)
         return
-    _LOGGER.info("Thuiswatts: add-on updated %s -> %s; starting it", before, after)
+    _LOGGER.info("Thuiswatts: add-on %s -> %s, integration running %s; starting it", before, after, running)
     await manager.async_start_addon()
