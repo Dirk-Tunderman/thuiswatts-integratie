@@ -35,6 +35,7 @@ from homeassistant.helpers.icon import async_get_icons
 
 from .bediening import BEDIEN_WAIT, COMMAND_BEDIEN, TABLE_DOMAINS, bedien_refusal, confirmation, report_fields
 from .bijwerken import find_addon, update_and_start
+from .ontdekt import COMMAND_TOEVOEGEN, Ontdekker
 from .lezen import enable_default_off
 from .machine import OPTIONS, PART_DOMAINS, is_control, machine_devices
 from .media import EXPECTED as MEDIA_EXPECTED, MEDIA_DOMAIN, MEDIA_WAIT, media_refusal, volume_level
@@ -272,11 +273,13 @@ def build_report(
     version: str,
     icons: dict[str, Any] | None = None,
     samsung: dict[str, Any] | None = None,
+    ontdekt: list[dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
     """Build the report from the current states; called fresh for every poll.
 
     icons: from report_icons; each view-only item and each switched-off entity gets its icon.
     samsung: the local Samsung washers/dryers the manager found (DIR-2075), or None.
+    ontdekt: the devices Home Assistant discovered (DIR-2090, ontdekt.py), or None.
     """
     entities = er.async_get(hass)
     devices = dr.async_get(hass)
@@ -493,6 +496,8 @@ def build_report(
     }
     if samsung is not None:
         report["samsung"] = samsung
+    if ontdekt is not None:
+        report["ontdekt"] = ontdekt
     return report
 
 
@@ -601,6 +606,8 @@ class Connection:
         # Samsung washers/dryers over the local network (DIR-2075): a background job finds and
         # reads them; build_report sends its snapshot. No network while the off-switch is off.
         self.samsung = SamsungManager(hass)
+        # Gevonden in je huis (DIR-2090): the devices HA discovered; a member's tap walks HA's own flow, backup first
+        self.ontdekt = Ontdekker(hass, self._schedule_push)
 
     def set_remote_enabled(self, enabled: bool) -> None:
         """Called by the switch."""
@@ -619,6 +626,8 @@ class Connection:
         self.entry.async_on_unload(self.hass.bus.async_listen(EVENT_STATE_CHANGED, self._on_state_changed))
         self.entry.async_on_unload(self._cancel_push)
         self.entry.async_on_unload(self.hass.bus.async_listen(er.EVENT_ENTITY_REGISTRY_UPDATED, self._on_entity_registry))
+        self.entry.async_on_unload(self.ontdekt.listen())
+        self.entry.async_on_unload(self.ontdekt.cancel)
         # Find and read the house's local Samsung laundry alongside the poll (cancelled on unload).
         self.entry.async_create_background_task(
             self.hass, self.samsung.async_run(), f"{DOMAIN} samsung {self.entry.entry_id}"
@@ -744,7 +753,12 @@ class Connection:
         direct: a report on a change; the server answers at once instead of holding it.
         """
         await self.session.async_ensure_token_valid()
-        body = build_report(self.hass, self.version, await report_icons(self.hass), self.samsung.report())
+        try:
+            ontdekt = await self.ontdekt.report()
+        except Exception as err:  # noqa: BLE001 - the report goes without the discovered devices
+            _LOGGER.debug("Thuiswatts could not list the discovered devices (%s)", type(err).__name__)
+            ontdekt = None
+        body = build_report(self.hass, self.version, await report_icons(self.hass), self.samsung.report(), ontdekt)
         if direct:
             body["direct"] = True
         async with self._http.post(
@@ -780,6 +794,9 @@ class Connection:
             return
         if command.get("type") == COMMAND_SAMSUNG:
             await self._execute_samsung(command_id, command.get("machine"), command.get("actie"))
+            return
+        if command.get("type") == COMMAND_TOEVOEGEN:
+            await self._execute_toevoegen(command_id, command.get("flow"), command.get("actie"), command.get("code"))
             return
         if service == SERVICE_UPDATE and entity_id is None:
             await self._execute_update(command_id)
@@ -892,6 +909,25 @@ class Connection:
                 _LOGGER.warning("Thuiswatts update failed: %s", err)
 
         self.hass.async_create_background_task(run(), "thuiswatts_bijwerken")
+
+    async def _execute_toevoegen(self, command_id: str, flow_id: Any, actie: Any, code: Any) -> None:
+        """Add a device Home Assistant discovered (DIR-2090), on a member's tap: answered at once, walked in the background.
+
+        Checked here again whatever the server sent: a discovered flow of an integration HA ships, never one for
+        locks, alarm panels or cameras (ontdekt.toegestaan). The next reports show each step and the outcome.
+        """
+        reason: str | None = "remote control is switched off" if not self.remote_enabled else None
+        if reason is None:
+            try:
+                reason = await self.ontdekt.refusal(flow_id, actie, code)
+            except Exception as err:  # noqa: BLE001 - reported as refused
+                reason = f"could not check ({type(err).__name__})"
+        if reason is not None:
+            _LOGGER.warning("Refused Thuiswatts toevoegen %s (%s %s): %s", command_id, flow_id, actie, reason)
+            await self._report_done(command_id, None, None, refused=True)
+            return
+        self.ontdekt.start(flow_id, actie, code if isinstance(code, str) else None)
+        await self._report_done(command_id, "bezig", None, refused=False)
 
     async def _execute_samsung(self, command_id: str, machine: Any, actie: Any) -> None:
         """Start, pause or stop a local Samsung washer/dryer (DIR-2075).

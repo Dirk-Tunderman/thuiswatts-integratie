@@ -41,6 +41,11 @@ def verbinding(statussen):
     c._http = NS(post=lambda *a, **k: (gezien.append(1), Resp(statussen.pop(0)))[1])
     c.server, c.version, c.hass = "http://server", "0.3.3", None
     c.samsung = NS(report=lambda: None)
+
+    async def niets():
+        return []
+
+    c.ontdekt = NS(report=niets, listen=lambda: (lambda: None), cancel=lambda: None)
     return c, gezien
 
 
@@ -70,6 +75,7 @@ async def main():
     c.hass = NS(bus=NS(async_listen=lambda *a: (lambda: None)))
     c.entry = NS(async_on_unload=lambda f: None, async_create_background_task=lambda h, coro, n: coro.close(), async_start_reauth=lambda h: reauth.append(1), entry_id="e")
     c.samsung = NS(report=lambda: None, async_run=lambda: asyncio.sleep(0))
+    c.ontdekt = NS(report=c.ontdekt.report, listen=lambda: (lambda: None), cancel=lambda: None)
     c.switch_ready = asyncio.Event()
     c.switch_ready.set()
     c.remote_enabled, c._lezen, c._failing = True, False, False
