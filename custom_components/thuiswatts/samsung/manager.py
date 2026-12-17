@@ -21,6 +21,7 @@ from homeassistant.core import HomeAssistant
 from . import discovery
 from .certificate import Identity
 from .client import ACTIONS, SamsungClient, SamsungError
+from .oui import SAMSUNG_OUI
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -66,9 +67,12 @@ class SamsungManager:
             self._loaded = True
         async with self._lock:
             v4, v6 = await self._interfaces()
+            known, direct = self._samsung_hosts()
             diagnosis: dict[str, Any] = {}
             try:
-                devices = await discovery.discover(v4_addresses=v4, v6_scopes=v6, diagnosis=diagnosis)
+                devices = await discovery.discover(
+                    v4_addresses=v4, v6_scopes=v6, diagnosis=diagnosis, unicast=direct, known=known
+                )
             except Exception as err:  # noqa: BLE001 - no machines rather than a crash
                 _LOGGER.debug("Samsung discovery failed (%s)", type(err).__name__)
                 devices = []
@@ -81,6 +85,19 @@ class SamsungManager:
                 if entry.get("di"):
                     self._addr[entry["di"]] = (device["host"], device["port"])
             self._snapshot = {"gezocht": _now(), "machines": machines, "zoek": diagnosis}
+
+    def _samsung_hosts(self) -> tuple[int, list[str]]:
+        """How many hosts HA's own DHCP list knows, and the addresses of the Samsung ones among them
+        (DIR-2075-12). HA fills that list itself (DHCP watcher, network scan, device trackers); a house
+        without the dhcp integration simply has none, and multicast still searches."""
+        try:
+            from homeassistant.components import dhcp  # noqa: PLC0415 - only inside HA
+
+            infos = dhcp.async_discovered_service_info(self.hass)
+        except Exception:  # noqa: BLE001 - no list rather than no search
+            return 0, []
+        entries = [(i.macaddress, i.ip, i.hostname) for i in infos]
+        return len(entries), discovery.samsung_hosts(entries, SAMSUNG_OUI)
 
     async def _interfaces(self) -> tuple[list[str] | None, list[int] | None]:
         """The IPv4 addresses and IPv6 interface indexes HA itself uses (its network settings).

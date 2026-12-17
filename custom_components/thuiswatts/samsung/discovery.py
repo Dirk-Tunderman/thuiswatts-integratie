@@ -12,7 +12,12 @@ interface got no washer or dryer in 38 hours):
     (HA's own network settings);
   - IPv6 ff02::158 and ff03::158 on every interface: OCF requires IPv6 and leaves IPv4
     optional, so a machine may only answer there;
-  - each request twice, a second apart: UDP may drop one.
+  - each request twice, a second apart: UDP may drop one;
+  - and straight to each address Home Assistant already knows for a Samsung network card
+    (DIR-2075-12, measured at Joost: a washer online in SmartThings answered no multicast in
+    six rounds, on any card). HA keeps that list itself (its DHCP watcher and network scan,
+    shown under Settings > Network); we read it, filter on Samsung's MAC prefixes and send
+    the same one GET /oic/res to each. No port scan, no address typed by anyone (P2, P7).
 What came back is counted (no address ever leaves the house): how many answers per IP
 version, how many OCF devices, which device types. That count is the measurement when
 nothing is found: no answer at all, or answers without a washer or dryer.
@@ -39,7 +44,9 @@ DEFAULT_SECURE_PORT = 5684
 GATHER_SECONDS = 4.0
 REPEAT_AFTER = 1.0  # the second send of each request
 MAX_TYPES = 8
+MAX_DIRECT = 16  # Samsung cards asked directly per round
 
+HOST_HINTS = ("samsung", "washer", "dryer", "wasmachine", "droger")
 WASHER_DRYER_HINTS = ("washer", "dryer", "oic.d.washer", "oic.d.dryer", "x.com.st.washer", "x.com.st.dryer")
 
 
@@ -66,6 +73,26 @@ def _host(addr: Any) -> str:
     return host
 
 
+def _is_v4(host: Any) -> bool:
+    try:
+        socket.inet_aton(host)
+    except (OSError, TypeError):
+        return False
+    return isinstance(host, str) and host.count(".") == 3
+
+
+def samsung_hosts(entries: list[tuple[str, str, str]], ouis: frozenset[str]) -> list[str]:
+    """The IPv4 addresses of the hosts HA knows whose MAC prefix is Samsung's, or whose name says
+    Samsung, washer or dryer. entries: (mac, ip, hostname) as HA's DHCP list gives them."""
+    out: list[str] = []
+    for mac, ip, hostname in entries:
+        hexmac = "".join(c for c in str(mac or "") if c.isalnum()).upper()
+        name = str(hostname or "").lower()
+        if (hexmac[:6] in ouis or any(w in name for w in HOST_HINTS)) and _is_v4(ip) and ip not in out:
+            out.append(ip)
+    return out
+
+
 def _request() -> bytes:
     request = coap.Message(type=coap.NON, code=coap.GET, mid=1234, token=coap.new_token())
     request.add(coap.URI_PATH, "oic")
@@ -89,12 +116,16 @@ async def discover(
     v6_scopes: list[int] | None = None,
     groups_v6: tuple[str, ...] = MCAST_GROUPS_V6,
     diagnosis: dict[str, Any] | None = None,
+    unicast: list[str] | None = None,
+    known: int = 0,
 ) -> list[dict[str, Any]]:
     """Return [{host, port, hrefs, types, di}] for each washer/dryer that answered.
 
     v4_addresses: the house's own IPv4 addresses to send from, besides the default.
     v6_scopes: interface indexes for IPv6 (None: every interface; []: no IPv6).
     diagnosis: filled with counts of what answered (see summarize), never an address.
+    unicast: IPv4 addresses to ask directly (the Samsung cards HA knows); known: how many
+    hosts HA knows in all (only counted, for the diagnosis).
     """
     loop = asyncio.get_running_loop()
     payload = _request()
@@ -102,6 +133,7 @@ async def discover(
     closers: list[asyncio.BaseTransport] = []
     senders: list[Callable[[], None]] = []
     collectors: list[tuple[int, _Collector]] = []
+    direct = [h for h in (unicast or []) if _is_v4(h)][:MAX_DIRECT]
 
     # IPv4: the default interface, then every address of the house.
     try:
@@ -121,6 +153,11 @@ async def discover(
                     sock.sendto(payload, (group, port))
                 except OSError as err:
                     errors.append(f"v4 {type(err).__name__}")
+            for host in direct:
+                try:
+                    sock.sendto(payload, (host, port))
+                except OSError as err:
+                    errors.append(f"uni {type(err).__name__}")
 
         senders.append(send4)
     except OSError as err:
@@ -167,6 +204,7 @@ async def discover(
     if diagnosis is not None:
         diagnosis.clear()
         diagnosis.update(summarize(answers, seen, errors, 1 + len(v4_addresses or []), len(scopes)))
+        diagnosis.update(dh=min(known, 9999), kd=len(direct), u=sum(1 for a in answers if a[0] in direct))
     return found
 
 

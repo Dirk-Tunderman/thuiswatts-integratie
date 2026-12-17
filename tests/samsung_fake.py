@@ -231,6 +231,15 @@ class FakeWasher:
         proto = _Server(self._on_mcast)
         self._mcast_transport, _ = await loop.create_datagram_endpoint(lambda: proto, sock=sock)
 
+    async def start_unicast(self, port: int) -> None:
+        """Answer /oic/res only when asked straight at 127.0.0.1:port, never over multicast
+        (like Joost's washer, DIR-2075-12: online, yet silent to every multicast)."""
+        loop = asyncio.get_running_loop()
+        sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        sock.bind(("127.0.0.1", port))
+        proto = _Server(self._on_mcast)
+        self._mcast_transport, _ = await loop.create_datagram_endpoint(lambda: proto, sock=sock)
+
     def _on_mcast(self, data: bytes, addr: Any) -> None:
         try:
             msg = coap.decode(data)

@@ -202,6 +202,76 @@ async def test_discovery_v6() -> None:
     w.stop()
 
 
+def test_samsung_hosts() -> None:
+    print("the Samsung cards in HA's own DHCP list (DIR-2075-12)")
+    from thuiswatts.samsung.oui import SAMSUNG_OUI
+
+    check("Samsung prefixes loaded", len(SAMSUNG_OUI) > 500 and "0000F0" in SAMSUNG_OUI, str(len(SAMSUNG_OUI)))
+    entries = [
+        ("0000f0aabbcc", "192.168.1.40", ""),            # Samsung prefix, no name (HA's own format)
+        ("00:00:F0:AA:BB:CD", "192.168.1.40", "x"),      # same address twice: asked once
+        ("a4b1c2d3e4f5", "192.168.1.41", "samsung-washer"),  # name says Samsung
+        ("a4b1c2d3e4f6", "192.168.1.42", "iphone"),      # neither
+        ("0000f0aabbce", "fe80::1", ""),                 # Samsung, but no IPv4
+        ("0000f0aabbcf", None, None),                    # broken entry
+    ]
+    got = discovery.samsung_hosts(entries, SAMSUNG_OUI)
+    check("Samsung prefix and Samsung name, each address once, IPv4 only", got == ["192.168.1.40", "192.168.1.41"], str(got))
+    check("an empty list asks no one", discovery.samsung_hosts([], SAMSUNG_OUI) == [])
+
+
+def test_manager_reads_ha_dhcp() -> None:
+    print("the manager reads HA's own DHCP list through HA's public helper (DIR-2075-12)")
+    from types import SimpleNamespace
+
+    from homeassistant.components.dhcp.models import DATA_DHCP, DHCPData, DhcpMatchers
+    from thuiswatts.samsung.manager import SamsungManager
+
+    data = DHCPData(integration_matchers=DhcpMatchers(set(), {}, {}))
+    data.address_data.update({
+        "0000f0aabbcc": {"ip": "192.168.1.40", "hostname": ""},
+        "a4b1c2d3e4f6": {"ip": "192.168.1.42", "hostname": "iphone"},
+    })
+    hass = SimpleNamespace(data={DATA_DHCP: data}, config=SimpleNamespace(path=lambda *a: "/tmp"))
+    m = SamsungManager.__new__(SamsungManager)
+    m.hass = hass
+    check("two hosts known, the Samsung one asked", m._samsung_hosts() == (2, ["192.168.1.40"]), str(m._samsung_hosts()))
+    m.hass = SimpleNamespace(data={})
+    check("no dhcp in this HA: nothing asked, no crash", m._samsung_hosts() == (0, []))
+
+
+async def test_discovery_unicast() -> None:
+    print("a machine silent to multicast is found by asking its address (DIR-2075-12)")
+    probe = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    probe.bind(("127.0.0.1", 0))
+    port = probe.getsockname()[1]
+    probe.close()
+    w = FakeWasher(kind="wasmachine", model="WW90T554AAE")
+    await w.start()
+    await w.start_unicast(port)
+    z0: dict = {}
+    none = await discovery.discover(timeout=1.5, port=port, v6_scopes=[], diagnosis=z0)
+    check("multicast alone does not find it", not [d for d in none if d["port"] == w.port], str(none))
+    z: dict = {}
+    found = await discovery.discover(timeout=1.5, port=port, v6_scopes=[], diagnosis=z, unicast=["127.0.0.1", "not-an-ip"], known=23)
+    hit = [d for d in found if d["port"] == w.port]
+    check("asking its address finds it", bool(hit), f"{found} {z}")
+    check("count: 23 hosts known, 1 asked, it answered", z.get("dh") == 23 and z.get("kd") == 1 and z.get("u", 0) >= 1, str(z))
+    check("no address in the count", "127.0.0.1" not in str(z), str(z))
+    if hit:
+        _, cert, key = generate_identity()
+        c = SamsungClient(hit[0]["host"], hit[0]["port"], lambda: build_context(cert, key))
+        try:
+            await c.connect()
+            data = await c.read()
+            check("read the washer found by its address", data.get("model") == "WW90T554AAE", str(data))
+        except Exception as err:  # noqa: BLE001
+            check("read the washer found by its address", False, repr(err))
+        finally:
+            c.close()
+    w.stop()
+
+
 async def _with(client: SamsungClient, fn):
     await client.connect()
     try:
@@ -217,6 +287,9 @@ async def main() -> None:
     await test_discovery()
     test_parse()
     await test_discovery_v6()
+    test_samsung_hosts()
+    test_manager_reads_ha_dhcp()
+    await test_discovery_unicast()
     print(f"\n{PASS} ok, {FAIL} failed")
     sys.exit(1 if FAIL else 0)
 
