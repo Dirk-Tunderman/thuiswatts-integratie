@@ -7,6 +7,7 @@ machine still has to confirm the property names (Joost's update is that measurem
 from __future__ import annotations
 
 import asyncio
+import socket
 import sys
 from pathlib import Path
 
@@ -131,6 +132,76 @@ async def test_discovery() -> None:
     w.stop()
 
 
+def _answer(payload) -> bytes:
+    msg = coap.Message(type=coap.NON, code=coap.CONTENT, mid=1, token=b"t")
+    msg.add(coap.CONTENT_FORMAT, coap.CBOR)
+    msg.payload = cbor.dumps(payload)
+    return msg.encode()
+
+
+def test_parse() -> None:
+    print("parse and count what answered (DIR-2075-11)")
+    anchor = "ocf://11111111-2222-3333-4444-555555555555"
+    washer = [
+        {"anchor": anchor, "href": "/oic/d", "rt": ["oic.wk.d", "oic.d.washer"], "eps": [{"ep": "coaps://[fe80::1]:49154"}]},
+        {"anchor": anchor, "href": "/x/op", "rt": ["x.com.samsung.da.operation"], "eps": [{"ep": "coaps://[fe80::1]:49154"}]},
+    ]
+    tv = [{"anchor": "ocf://tv-1", "href": "/oic/d", "rt": ["oic.wk.d", "oic.d.tv"]}]
+    answers = [
+        ("fe80::1%eth0", _answer(washer), 6),
+        ("192.168.1.20", _answer(washer), 4),
+        ("192.168.1.30", _answer(tv), 4),
+        ("192.168.1.31", b"not coap", 4),
+    ]
+    found, seen = discovery.parse(answers)
+    check("OCF 1.x washer found from its /oic/d link", len(found) == 1, str(found))
+    check("one device, the IPv4 address preferred", found and found[0]["host"] == "192.168.1.20", str(found))
+    check("secure port from eps", found and found[0]["port"] == 49154)
+    check("device id from the anchor", found and found[0]["di"] == anchor.removeprefix("ocf://"))
+    z = discovery.summarize(answers, seen, ["v6 OSError"], 2, 1)
+    check("count: v4 3, v6 1", z["v4"] == 3 and z["v6"] == 1, str(z))
+    check("two OCF devices (washer once, tv)", z["ocf"] == 2, str(z))
+    check("device types listed", z["dt"] == ["oic.d.tv", "oic.d.washer"], str(z))
+    check("one answerer looks Samsung", z["sa"] == 1, str(z))
+    check("no address in the count", not any(a in str(z) for a in ("192.168", "fe80")), str(z))
+    only_tv, seen2 = discovery.parse([("192.168.1.30", _answer(tv), 4)])
+    check("a tv alone is no washer", only_tv == [] and len(seen2) == 1)
+
+
+async def test_discovery_v6() -> None:
+    print("discovery over IPv6 multicast only, OCF 1.x form (best effort)")
+    try:
+        scope = socket.if_nametoindex("lo0" if sys.platform == "darwin" else "lo")
+    except OSError as err:
+        check("ipv6 loopback", False, f"skipped: {err}")
+        return
+    w = FakeWasher(kind="droger", model="DV90T5240AW")
+    await w.start(v6=True)
+    try:
+        await w.start_multicast_v6(scope)
+    except OSError as err:
+        check("ipv6 multicast bind", False, f"skipped: {err}")
+        w.stop()
+        return
+    z: dict = {}
+    found = await discovery.discover(timeout=2.0, v6_scopes=[scope], diagnosis=z)
+    hit = [d for d in found if d["port"] == w.port]
+    check("IPv6 discovery finds a machine that answers only there", bool(hit), f"{found} {z}")
+    check("the count says it came over IPv6", z.get("v6", 0) >= 1, str(z))
+    if hit:
+        _, cert, key = generate_identity()
+        c = SamsungClient(hit[0]["host"], hit[0]["port"], lambda: build_context(cert, key))
+        try:
+            await c.connect()
+            data = await c.read()
+            check("read the dryer over IPv6 DTLS", data.get("model") == "DV90T5240AW" and c.device_type == "droger", str(data))
+        except Exception as err:  # noqa: BLE001
+            check("read the dryer over IPv6 DTLS", False, f"{hit[0]['host']} {err!r}")
+        finally:
+            c.close()
+    w.stop()
+
+
 async def _with(client: SamsungClient, fn):
     await client.connect()
     try:
@@ -144,6 +215,8 @@ async def main() -> None:
     await test_client()
     await test_device_type()
     await test_discovery()
+    test_parse()
+    await test_discovery_v6()
     print(f"\n{PASS} ok, {FAIL} failed")
     sys.exit(1 if FAIL else 0)
 

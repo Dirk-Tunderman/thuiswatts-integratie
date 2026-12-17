@@ -65,11 +65,14 @@ class SamsungManager:
             await self._identity.async_load()
             self._loaded = True
         async with self._lock:
+            v4, v6 = await self._interfaces()
+            diagnosis: dict[str, Any] = {}
             try:
-                devices = await discovery.discover()
+                devices = await discovery.discover(v4_addresses=v4, v6_scopes=v6, diagnosis=diagnosis)
             except Exception as err:  # noqa: BLE001 - no machines rather than a crash
                 _LOGGER.debug("Samsung discovery failed (%s)", type(err).__name__)
                 devices = []
+                diagnosis = {"f": [type(err).__name__[:30]]}
             machines: list[dict[str, Any]] = []
             self._addr = {}
             for device in devices[:MAX_MACHINES]:
@@ -77,7 +80,21 @@ class SamsungManager:
                 machines.append(entry)
                 if entry.get("di"):
                     self._addr[entry["di"]] = (device["host"], device["port"])
-            self._snapshot = {"gezocht": _now(), "machines": machines}
+            self._snapshot = {"gezocht": _now(), "machines": machines, "zoek": diagnosis}
+
+    async def _interfaces(self) -> tuple[list[str] | None, list[int] | None]:
+        """The IPv4 addresses and IPv6 interface indexes HA itself uses (its network settings).
+        None means: let discovery use the default interface (IPv4) or every interface (IPv6)."""
+        try:
+            from homeassistant.components import network  # noqa: PLC0415 - only inside HA
+
+            adapters = await network.async_get_adapters(self.hass)
+        except Exception:  # noqa: BLE001 - the defaults still search
+            return None, None
+        enabled = [a for a in adapters if a.get("enabled")]
+        v4 = [ip["address"] for a in enabled for ip in a.get("ipv4") or [] if ip.get("address")]
+        v6 = [a["index"] for a in enabled if a.get("index") and a.get("ipv6")]
+        return v4 or None, v6 or None
 
     async def _read_one(self, host: str, port: int) -> dict[str, Any]:
         """Read one machine; a refusal or no answer becomes a status, never an exception."""

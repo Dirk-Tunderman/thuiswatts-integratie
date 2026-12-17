@@ -15,6 +15,7 @@ machine confirms or corrects them (Joost's update is that measurement).
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import datetime
 import socket
 from typing import Any
@@ -192,11 +193,15 @@ class FakeWasher:
             conn.send(reply.encode())
             self._flush(conn, addr)
 
-    async def start(self) -> int:
-        """Bind the DTLS server; return the port."""
+    async def start(self, *, v6: bool = False) -> int:
+        """Bind the DTLS server (IPv4 loopback, or every IPv6 address); return the port."""
         loop = asyncio.get_running_loop()
-        sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-        sock.bind(("127.0.0.1", 0))
+        if v6:
+            sock = socket.socket(socket.AF_INET6, socket.SOCK_DGRAM)
+            sock.bind(("::", 0))
+        else:
+            sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+            sock.bind(("127.0.0.1", 0))
         self.port = sock.getsockname()[1]
         proto = _Server(self._on_datagram)
         self._transport, _ = await loop.create_datagram_endpoint(lambda: proto, sock=sock)
@@ -212,6 +217,20 @@ class FakeWasher:
         proto = _Server(self._on_mcast)
         self._mcast_transport, _ = await loop.create_datagram_endpoint(lambda: proto, sock=sock)
 
+    async def start_multicast_v6(self, scope: int, group: str = "ff02::158", port: int = discovery.COAP_PORT) -> None:
+        """Answer OCF discovery only over IPv6 multicast, in OCF 1.x form: a flat list of
+        links with an anchor, the device type only on the /oic/d link (like a real OCF device)."""
+        loop = asyncio.get_running_loop()
+        sock = socket.socket(socket.AF_INET6, socket.SOCK_DGRAM)
+        sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        with contextlib.suppress(AttributeError, OSError):
+            sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEPORT, 1)
+        sock.bind(("::", port))
+        discovery.join_multicast_v6(sock, group, scope)
+        self.ocf1 = True
+        proto = _Server(self._on_mcast)
+        self._mcast_transport, _ = await loop.create_datagram_endpoint(lambda: proto, sock=sock)
+
     def _on_mcast(self, data: bytes, addr: Any) -> None:
         try:
             msg = coap.decode(data)
@@ -221,6 +240,15 @@ class FakeWasher:
             return
         reply = coap.Message(type=coap.NON, code=coap.CONTENT, mid=msg.mid, token=msg.token)
         reply.add(coap.CONTENT_FORMAT, coap.CBOR)
+        if getattr(self, "ocf1", False):
+            anchor = f"ocf://{self.uuid}"
+            eps = [{"ep": f"coaps://[::1]:{self.port}"}]
+            reply.payload = cbor.dumps([
+                {"anchor": anchor, "href": "/oic/d", "rt": ["oic.wk.d", self._dev_rt], "if": ["oic.if.r"], "eps": eps},
+                {"anchor": anchor, "href": "/washer/operatingstate", "rt": [self._op_rt], "if": ["oic.if.rw"], "eps": eps},
+            ])
+            self._mcast_transport.sendto(reply.encode(), addr)
+            return
         reply.payload = cbor.dumps([{"di": self.uuid, "links": [
             {"href": "/washer/operatingstate", "rt": [self._op_rt],
              "eps": [{"ep": f"coaps://127.0.0.1:{self.port}"}]},

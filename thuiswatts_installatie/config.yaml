@@ -1,5 +1,5 @@
 name: Thuiswatts installatie
-version: "0.3.4"
+version: "0.3.5"
 slug: thuiswatts_installatie
 description: Zet de Thuiswatts-koppeling op je systeem en herstart daarna.
 url: https://github.com/Dirk-Tunderman/thuiswatts-integratie
