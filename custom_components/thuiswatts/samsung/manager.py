@@ -3,9 +3,10 @@
 Our own code (P8). A background job on the connection discovers the machines
 (no IP from the resident), reads each one, and keeps a small snapshot that
 build_report sends as the "samsung" field. It also runs one kind of command:
-start, pause or stop, through the machine's own operating state, after the
-server's allowlist and only while Smart Control is on. Reading never changes
-the machine; the three commands are the only writes, each on the resident's tap.
+start, pause or stop through the machine's own operating state (start and pause
+only while Smart Control is on), or power on/off only where the machine itself
+allows remote power (DIR-2075-13), after the server's allowlist. Reading never
+changes the machine; these are the only writes, each on the resident's tap.
 """
 
 from __future__ import annotations
@@ -28,6 +29,7 @@ _LOGGER = logging.getLogger(__name__)
 REFRESH_SECONDS = 60  # between full reads of the machines
 CONNECT_TIMEOUT = 20  # a whole read of one machine
 MAX_MACHINES = 8
+SEEN_SECONDS = 24 * 3600  # how long a machine seen before stays in the report while it is silent
 
 
 class SamsungManager:
@@ -41,6 +43,7 @@ class SamsungManager:
         self._addr: dict[str, tuple[str, int]] = {}  # machine id -> (host, port)
         self._lock = asyncio.Lock()
         self._enabled = True
+        self._seen: dict[str, tuple[float, dict[str, Any]]] = {}  # machine id -> (when, last known name/kind)
 
     def set_enabled(self, enabled: bool) -> None:
         """Mirror the resident's off-switch: no network while remote control is off."""
@@ -84,7 +87,25 @@ class SamsungManager:
                 machines.append(entry)
                 if entry.get("di"):
                     self._addr[entry["di"]] = (device["host"], device["port"])
+            machines += self._remembered(machines)
             self._snapshot = {"gezocht": _now(), "machines": machines, "zoek": diagnosis}
+
+    def _remembered(self, machines: list[dict[str, Any]]) -> list[dict[str, Any]]:
+        """A machine seen before that does not answer now (DIR-2075-13): a Samsung washer that is switched off
+        goes silent on the network within minutes (localthings README), so it stays in the report as
+        onbereikbaar for a day instead of vanishing from the app. Never more than MAX_MACHINES."""
+        now = time.monotonic()
+        for entry in machines:
+            if entry.get("di") and entry.get("s") == "gekoppeld":
+                self._seen[entry["di"]] = (now, {k: entry.get(k) for k in ("di", "k", "n", "m", "au")})
+        here = {e.get("di") for e in machines}
+        out = []
+        for di, (when, last) in list(self._seen.items()):
+            if now - when > SEEN_SECONDS:
+                del self._seen[di]
+            elif di not in here and len(machines) + len(out) < MAX_MACHINES:
+                out.append({**last, "s": "onbereikbaar", "r": "stil", "aa": None})
+        return out
 
     def _samsung_hosts(self) -> tuple[int, list[str]]:
         """How many hosts HA's own DHCP list knows, and the addresses of the Samsung ones among them
@@ -129,7 +150,7 @@ class SamsungManager:
             client.close()
 
     async def control(self, machine_id: str, action: str) -> dict[str, Any]:
-        """Start, pause or stop one machine. The caller has checked the allowlist already."""
+        """Start, pause, stop, or power on/off one machine. The caller has checked the allowlist already."""
         if action not in ACTIONS:
             raise SamsungError("geweigerd", f"action {action!r}")
         addr = self._addr.get(machine_id)
@@ -161,6 +182,16 @@ def _wire(data: dict[str, Any], kind: str | None) -> dict[str, Any]:
         "rm": data.get("resterend_min"),
         "vg": data.get("voortgang"),
         "af": data.get("afstand"),
+        # since 0.3.7 (DIR-2075-13): Samsung's own state word, power and whether the model allows remote
+        # power, the programme, power now (W) and in total (Wh), active fault codes, kids lock
+        "st": data.get("staat"),
+        "aa": data.get("aan"),
+        "au": bool(data.get("aan_uit")),
+        "pr": data.get("programma"),
+        "w": data.get("watt"),
+        "wh": data.get("wh"),
+        "er": data.get("storing") or [],
+        "ks": data.get("kinderslot"),
     }
 
 

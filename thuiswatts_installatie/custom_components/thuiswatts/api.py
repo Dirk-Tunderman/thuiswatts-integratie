@@ -939,10 +939,11 @@ class Connection:
         await self._report_done(command_id, "bezig", None, refused=False)
 
     async def _execute_samsung(self, command_id: str, machine: Any, actie: Any) -> None:
-        """Start, pause or stop a local Samsung washer/dryer (DIR-2075).
+        """Start, pause, stop, or power on/off a local Samsung washer/dryer (DIR-2075, -13).
 
-        The allowlist (three actions) is the first guard; the client checks Smart
-        Control as the second. A refusal or no answer is reported as refused.
+        The allowlist (SAMSUNG_ACTIONS) is the first guard; the client checks Smart
+        Control and the machine's own remote-power flag as the second. A refusal or
+        no answer is reported as refused.
         """
         if not self.remote_enabled:
             reason = "remote control is switched off"
@@ -958,7 +959,7 @@ class Connection:
             return
         try:
             state = await self.samsung.control(machine, actie)
-            staat = state.get("fase") or ("gepauzeerd" if state.get("gepauzeerd") else "ok")
+            staat = state.get("fase") or state.get("staat") or ("aan" if state.get("aan") else "uit" if state.get("aan") is False else "ok")
             await self._report_done(command_id, staat, None, refused=False)
         except SamsungError as err:
             _LOGGER.warning("Thuiswatts samsung %s for %s refused: %s", command_id, machine, err.reason)

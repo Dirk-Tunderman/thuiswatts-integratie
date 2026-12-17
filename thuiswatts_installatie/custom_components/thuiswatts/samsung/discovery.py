@@ -2,7 +2,8 @@
 
 Our own code (P8). OCF's own way: a CoAP multicast GET for /oic/res. Every OCF device
 answers from its own address with its resource list; a secure device lists its coaps
-endpoint (the DTLS port) in each link's "eps". We keep the washers and dryers, with the
+endpoint (the DTLS port) in each link's "eps", or (a real Samsung, IoTivity form) in a
+link's "p": {"sec": true, "port": ...}. We keep the washers and dryers, with the
 address and the secure port we read from the device itself, so the resident never
 types an IP (P2, P7). Nothing is written; this only asks who is there.
 
@@ -296,7 +297,7 @@ def _read_device(host: str, payload: Any) -> dict[str, Any] | None:
             if link.get("href"):
                 hrefs.append(link["href"])
             types += rts
-            secure_port = secure_port or _secure_port(link.get("eps"))
+            secure_port = secure_port or _secure_port(link.get("eps")) or _iotivity_port(link.get("p"))
     if not is_laundry:
         return None
     return {"host": host, "port": secure_port or DEFAULT_SECURE_PORT, "hrefs": hrefs, "types": sorted(set(types))}
@@ -315,6 +316,16 @@ def _secure_port(eps: Any) -> int | None:
                 if 0 < p < 65536:
                     return p
     return None
+
+
+def _iotivity_port(p: Any) -> int | None:
+    """The DTLS port in the older IoTivity form a real Samsung answers with (DIR-2075-13): no "eps",
+    but {"sec": true, "port": 49154} in a link's "p" (localthings fixture dryer_dv90db7845geu4_device.json,
+    oic_res, read 17-12-2026)."""
+    if not isinstance(p, dict) or p.get("sec") is not True:
+        return None
+    port = p.get("port")
+    return port if isinstance(port, int) and not isinstance(port, bool) and 0 < port < 65536 else None
 
 
 def join_multicast(sock: socket.socket, group: str = MCAST_GROUP, iface: str = "0.0.0.0") -> None:

@@ -1,8 +1,9 @@
 """The Samsung local route, headless: codecs, the client against a fake machine,
 and discovery over loopback multicast. Run with the HA venv python.
 
-Proves the REAL protocol (DTLS + CoAP + OCF), not a mocked function. A real Samsung
-machine still has to confirm the property names (Joost's update is that measurement)."""
+Proves the REAL protocol (DTLS + CoAP + OCF), not a mocked function, against a fake that
+carries a real Samsung recording's hrefs and property names (DIR-2075-13). A real machine
+at a customer (Joost) is still the last proof."""
 
 from __future__ import annotations
 
@@ -55,63 +56,128 @@ def make_client(w: FakeWasher) -> SamsungClient:
 
 
 async def test_client() -> None:
-    print("client against a fake washer")
+    print("client against a fake washer with a real Samsung's resources (DIR-2075-13)")
     w = FakeWasher(kind="wasmachine", model="WW90T554AAE", name="Wasmachine")
     await w.start()
+    op = "/operational/state/vs/0"
 
     data = await _with(make_client(w), lambda c: c.read())
     check("status gekoppeld", data["status"] == "gekoppeld", str(data))
-    check("kind wasmachine", data.get("device_type") is None or True)  # device_type on client
     check("model read over DTLS", data["model"] == "WW90T554AAE", str(data.get("model")))
     check("naam read", data["naam"] == "Wasmachine")
-    check("idle: not running", data["draait"] is False)
-    check("smart control reported on", data["afstand"] is True)
+    check("Ready: not running, state word kept", data["draait"] is False and data["staat"] == "ready", str(data))
+    check("Ready: the reloaded course time is no time left", data["resterend_min"] == 0, str(data["resterend_min"]))
+    check("Ready: no phase, no progress", data["fase"] is None and data["voortgang"] is None, str(data))
+    check("smart control from /remotectrl/0", data["afstand"] is True)
+    check("power from /power/0 (recording: off)", data["aan"] is False, str(data["aan"]))
+    check("remote power not allowed (setinfo false)", data["aan_uit"] is False)
+    check("programme Course_01 on Table_02 -> Normaal", data["programma"] == "Normaal", str(data["programma"]))
+    check("instantaneousPower -500 is no reading", data["watt"] is None, str(data["watt"]))
+    check("cumulativePower in Wh", data["wh"] == 121100, str(data["wh"]))
+    check("no active faults", data["storing"] == [], str(data["storing"]))
+    check("kids lock off", data["kinderslot"] is False, str(data["kinderslot"]))
 
-    w.set_machine("run")
-    w.remaining = 5400
+    w.set_machine("Run", remaining="01:29:30", progress="Rinse", pct="35")
     data = await _with(make_client(w), lambda c: c.read())
-    check("running after start", data["draait"] is True, str(data))
-    check("remaining ~90 min", data["resterend_min"] == 90, str(data["resterend_min"]))
-    check("fase is a job phase", data["fase"] in ("wash", "run"), str(data["fase"]))
+    check("running after Run", data["draait"] is True, str(data))
+    check("remaining 01:29:30 -> 90 min", data["resterend_min"] == 90, str(data["resterend_min"]))
+    check("fase is the progress word", data["fase"] == "rinse", str(data["fase"]))
+    check("voortgang from the string percentage", data["voortgang"] == 35, str(data["voortgang"]))
+    check("running means power on", data["aan"] is True)
 
     out = await _with(make_client(w), lambda c: c.control("pauze"))
-    check("control pauze -> machine paused", w.machine_state == "pause", w.machine_state)
-    check("control read-back gepauzeerd", out["gepauzeerd"] is True, str(out))
-
+    check("pauze writes state Pause on the real href", w.writes[-1] == (op, {"x.com.samsung.da.state": "Pause"}), str(w.writes[-1:]))
+    check("pauze read-back gepauzeerd", out["gepauzeerd"] is True and w.machine_state == "Pause", str(out))
+    out = await _with(make_client(w), lambda c: c.control("start"))
+    check("start writes Run", w.writes[-1][1] == {"x.com.samsung.da.state": "Run"} and out["draait"] is True, str(out))
     out = await _with(make_client(w), lambda c: c.control("stop"))
-    check("control stop -> machine stop", w.machine_state == "stop")
+    check("stop writes Ready", w.writes[-1][1] == {"x.com.samsung.da.state": "Ready"} and w.machine_state == "Ready")
+    check("stop read-back: nothing left", out["draait"] is False and out["resterend_min"] == 0, str(out))
 
     w.finish()
     data = await _with(make_client(w), lambda c: c.read())
-    check("finish -> klaar", data["klaar"] is True, str(data))
+    check("Finish with state still Run -> klaar, not running", data["klaar"] is True and data["draait"] is False, str(data))
+    check("Finish: frozen 00:01:00 is no time left, progress 100", data["resterend_min"] == 0 and data["voortgang"] == 100, str(data))
 
-    # Smart Control off: control refuses, reading still works.
+    # Smart Control off: start and pause refused before any write; stop still goes; reading still works.
+    w.set_machine("Run")
     w.remote_enabled = False
     data = await _with(make_client(w), lambda c: c.read())
-    check("read works with smart control off", data["status"] == "gekoppeld")
-    check("afstand reported off", data["afstand"] is False)
+    check("read works with smart control off", data["status"] == "gekoppeld" and data["afstand"] is False, str(data))
+    before = len(w.writes)
+    for actie in ("start", "pauze"):
+        refused = False
+        try:
+            await _with(make_client(w), lambda c, a=actie: c.control(a))
+        except SamsungError as err:
+            refused = err.reason == "geweigerd"
+        check(f"{actie} refused when smart control off", refused)
+    check("nothing written when refused", len(w.writes) == before, str(w.writes[before:]))
+    out = await _with(make_client(w), lambda c: c.control("stop"))
+    check("stop goes without smart control", w.machine_state == "Ready" and out["draait"] is False, w.machine_state)
+
+    # Power: refused where the model says remote power is not allowed (most laundry boards).
+    before = len(w.writes)
     refused = False
     try:
-        await _with(make_client(w), lambda c: c.control("start"))
+        await _with(make_client(w), lambda c: c.control("aan"))
     except SamsungError as err:
         refused = err.reason == "geweigerd"
-    check("control refused when smart control off", refused)
-
+    check("aan refused when the model does not allow remote power", refused and len(w.writes) == before)
+    refused = False
+    try:
+        await _with(make_client(w), lambda c: c.control("programma"))
+    except SamsungError as err:
+        refused = err.reason == "geweigerd"
+    check("anything else refused", refused)
     w.stop()
+
+    # A model that does allow it, and a board that ends the session after each write.
+    p = FakeWasher(kind="wasmachine", power_allowed=True, close_after_post=True)
+    await p.start()
+    data = await _with(make_client(p), lambda c: c.read())
+    check("aan_uit offered where setinfo allows it", data["aan_uit"] is True)
+    out = await _with(make_client(p), lambda c: c.control("aan"))
+    check("aan writes /power/0 value true, read back after a new session", p.power is True and out == {"aan": True}
+          and p.writes[-1] == ("/power/0", {"value": True}), f"{out} {p.writes[-1:]}")
+    out = await _with(make_client(p), lambda c: c.control("uit"))
+    check("uit switches it off", p.power is False and out == {"aan": False})
+    p.set_machine("Run")
+    out = await _with(make_client(p), lambda c: c.control("pauze"))
+    check("pauze read back after the board closed the session", out.get("gepauzeerd") is True, str(out))
+    p.stop()
 
 
 async def test_device_type() -> None:
-    print("client sets device type from /oic/res + /oic/d")
+    print("client: a dryer from /oic/d, its programme from its own table")
     w = FakeWasher(kind="droger", model="DV90T5240AW", name="Droger")
     await w.start()
     c = make_client(w)
     await c.connect()
     try:
-        await c.read()
+        data = await c.read()
         check("droger recognised", c.device_type == "droger", str(c.device_type))
+        from thuiswatts.samsung.programmas import PROGRAMMAS
+        want = PROGRAMMAS["droger:Table_03"]["51"]
+        check(f"dryer programme Course_51 on Table_03 -> {want}", data["programma"] == want, str(data["programma"]))
     finally:
         c.close()
     w.stop()
+
+
+def test_mapping() -> None:
+    print("model and faults from real shapes")
+    from thuiswatts.samsung.client import _alarms, _model
+
+    da = "x.com.samsung.da."
+    check("model from setinfo modelCode", _model({}, {da + "modelCode": "M(None),W(WD11DB7B85GWU3)"}, {}) == "WD11DB7B85GWU3")
+    check("model from the board description", _model({}, {}, {da + "description": "DA_WM_TP2_20_COMMON_WA8000T/DC92-02810A_0002"}) == "WA8000T")
+    items = {da + "items": [
+        {da + "code": "ErrorCode", da + "state": "Deleted"},
+        {da + "code": "FilterAlarm_OFF", da + "state": "Occurred"},
+        {da + "code": "DoorA_Opened", da + "state": "Occurred"},
+    ]}
+    check("only active faults (no Deleted, no _OFF)", _alarms(items) == ["DoorA_Opened"], str(_alarms(items)))
 
 
 async def test_discovery() -> None:
@@ -164,6 +230,12 @@ def test_parse() -> None:
     check("device types listed", z["dt"] == ["oic.d.tv", "oic.d.washer"], str(z))
     check("one answerer looks Samsung", z["sa"] == 1, str(z))
     check("no address in the count", not any(a in str(z) for a in ("192.168", "fe80")), str(z))
+    iot = [{"di": "uuid-2", "links": [
+        {"href": "/oic/sec/doxm", "rt": ["oic.r.doxm"], "p": {"bm": 1, "sec": True, "port": 49154}},
+        {"href": "/oic/d", "rt": ["oic.wk.d", "oic.d.dryer"], "p": {"bm": 1, "sec": False}},
+    ]}]
+    real, _ = discovery.parse([("192.168.1.50", _answer(iot), 4)])
+    check("a real Samsung's IoTivity answer: secure port from p (DIR-2075-13)", real and real[0]["port"] == 49154, str(real))
     only_tv, seen2 = discovery.parse([("192.168.1.30", _answer(tv), 4)])
     check("a tv alone is no washer", only_tv == [] and len(seen2) == 1)
 
@@ -240,6 +312,22 @@ def test_manager_reads_ha_dhcp() -> None:
     check("no dhcp in this HA: nothing asked, no crash", m._samsung_hosts() == (0, []))
 
 
+def test_manager_remembers() -> None:
+    print("a machine that goes silent (switched off) stays in the report as onbereikbaar (DIR-2075-13)")
+    from thuiswatts.samsung.manager import SamsungManager, _wire
+
+    m = SamsungManager.__new__(SamsungManager)
+    m._seen = {}
+    seen = _wire({"status": "gekoppeld", "di": "w1", "naam": "Wasmachine", "model": "WW90T554AAE", "aan": True,
+                  "aan_uit": False, "programma": "Normaal", "staat": "run", "draait": True}, "wasmachine")
+    check("wire carries the new fields", seen["st"] == "run" and seen["aa"] is True and seen["au"] is False
+          and seen["pr"] == "Normaal" and seen["er"] == [], str(seen))
+    check("a machine that answers is not added twice", m._remembered([seen]) == [])
+    later = m._remembered([])
+    check("silent now: kept, onbereikbaar, power unknown", len(later) == 1 and later[0]["s"] == "onbereikbaar"
+          and later[0]["di"] == "w1" and later[0]["n"] == "Wasmachine" and later[0]["aa"] is None, str(later))
+
+
 async def test_discovery_unicast() -> None:
     print("a machine silent to multicast is found by asking its address (DIR-2075-12)")
     probe = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
@@ -286,9 +374,11 @@ async def main() -> None:
     await test_device_type()
     await test_discovery()
     test_parse()
+    test_mapping()
     await test_discovery_v6()
     test_samsung_hosts()
     test_manager_reads_ha_dhcp()
+    test_manager_remembers()
     await test_discovery_unicast()
     print(f"\n{PASS} ok, {FAIL} failed")
     sys.exit(1 if FAIL else 0)
