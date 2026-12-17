@@ -46,6 +46,7 @@ def verbinding(statussen):
         return []
 
     c.ontdekt = NS(report=niets, listen=lambda: (lambda: None), cancel=lambda: None)
+    c.statistiek = NS(async_refresh=niets, report=lambda: None, verstuurd=lambda: None)  # DIR-2102-2
     return c, gezien
 
 

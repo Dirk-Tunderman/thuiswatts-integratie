@@ -36,6 +36,7 @@ from homeassistant.helpers.icon import async_get_icons
 from .bediening import BEDIEN_WAIT, COMMAND_BEDIEN, TABLE_DOMAINS, bedien_refusal, confirmation, report_fields
 from .bijwerken import find_addon, update_and_start
 from .ontdekt import COMMAND_TOEVOEGEN, Ontdekker
+from .statistiek import Statistiek
 from .lezen import enable_default_off
 from .machine import OPTIONS, PART_DOMAINS, is_control, machine_devices
 from .media import EXPECTED as MEDIA_EXPECTED, MEDIA_DOMAIN, MEDIA_WAIT, media_refusal, volume_level
@@ -274,12 +275,14 @@ def build_report(
     icons: dict[str, Any] | None = None,
     samsung: dict[str, Any] | None = None,
     ontdekt: list[dict[str, Any]] | None = None,
+    statistiek: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Build the report from the current states; called fresh for every poll.
 
     icons: from report_icons; each view-only item and each switched-off entity gets its icon.
     samsung: the local Samsung washers/dryers the manager found (DIR-2075), or None.
     ontdekt: the devices Home Assistant discovered (DIR-2090, ontdekt.py), or None.
+    statistiek: the month totals of the energy and gas counters (DIR-2102-2, statistiek.py), or None.
     """
     entities = er.async_get(hass)
     devices = dr.async_get(hass)
@@ -498,6 +501,8 @@ def build_report(
         report["samsung"] = samsung
     if ontdekt is not None:
         report["ontdekt"] = ontdekt
+    if statistiek is not None:
+        report["statistiek"] = statistiek
     return report
 
 
@@ -608,6 +613,7 @@ class Connection:
         self.samsung = SamsungManager(hass)
         # Gevonden in je huis (DIR-2090): the devices HA discovered; a member's tap walks HA's own flow, backup first
         self.ontdekt = Ontdekker(hass, self._schedule_push)
+        self.statistiek = Statistiek(hass)
 
     def set_remote_enabled(self, enabled: bool) -> None:
         """Called by the switch."""
@@ -758,7 +764,8 @@ class Connection:
         except Exception as err:  # noqa: BLE001 - the report goes without the discovered devices
             _LOGGER.debug("Thuiswatts could not list the discovered devices (%s)", type(err).__name__)
             ontdekt = None
-        body = build_report(self.hass, self.version, await report_icons(self.hass), self.samsung.report(), ontdekt)
+        await self.statistiek.async_refresh()
+        body = build_report(self.hass, self.version, await report_icons(self.hass), self.samsung.report(), ontdekt, self.statistiek.report())
         if direct:
             body["direct"] = True
         async with self._http.post(
@@ -774,6 +781,8 @@ class Connection:
             data = await resp.json(content_type=None)
         if not isinstance(data, dict) or not isinstance(data.get("opdrachten", []), list):
             raise ValueError("unexpected answer")
+        if "statistiek" in body:
+            self.statistiek.verstuurd()
         return data.get("opdrachten", [])
 
     async def _execute(self, command: Any) -> None:

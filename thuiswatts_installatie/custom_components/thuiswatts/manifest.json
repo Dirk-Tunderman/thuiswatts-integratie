@@ -4,6 +4,7 @@
   "after_dependencies": [
     "hassio",
     "network",
+    "recorder",
     "script"
   ],
   "codeowners": [
@@ -19,5 +20,5 @@
   "iot_class": "cloud_polling",
   "issue_tracker": "https://github.com/Dirk-Tunderman/thuiswatts-integratie/issues",
   "requirements": [],
-  "version": "0.3.5"
+  "version": "0.3.6"
 }
