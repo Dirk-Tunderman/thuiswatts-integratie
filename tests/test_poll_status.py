@@ -25,6 +25,9 @@ class Resp:
         async def readany():
             if rest and rest[0] is None:  # a server that went silent
                 await asyncio.sleep(3600)
+            if rest and rest[0] == "traag":  # a space that comes a moment later
+                rest.pop(0)
+                await asyncio.sleep(0.1)
             return rest.pop(0) if rest else b""
 
         self.content = NS(readany=readany)
@@ -128,9 +131,11 @@ async def main():
     # a server that breathes: its answer is read with a limit per piece; silent past it is AdemWeg, a timeout
     api.ADEM_READ_TIMEOUT = 0.2
     c, gezien = verbinding([])
-    antwoorden = [Resp(200, {"X-Thuiswatts-Adem": "5000"}, (b"  ", b" ", b'{"opdrachten": [1]}')), Resp(200, {"X-Thuiswatts-Adem": "5000"}, (b" ", None))]
+    api.ADEM_BEWEZEN = 0.05
+    antwoorden = [Resp(200, {"X-Thuiswatts-Adem": "5000"}, (b'{"opdrachten": [2]}',)), Resp(200, {"X-Thuiswatts-Adem": "5000"}, ("traag", b" ", b'{"opdrachten": [1]}')), Resp(200, {"X-Thuiswatts-Adem": "5000"}, (b" ", None))]
     c._http = NS(post=lambda *a, **k: (gezien.append(k), antwoorden.pop(0))[1])
-    assert await c._poll() == [1] and c._adem
+    assert await c._poll() == [2] and not c._adem, "an answer that came at once proves nothing (a proxy may hold it back)"
+    assert await c._poll() == [1] and c._adem, "an answer that came in over time: the spaces pass"
     try:
         await c._poll()
         raise AssertionError("a silent breathing server is not given up")

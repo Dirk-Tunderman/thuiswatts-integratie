@@ -25,6 +25,7 @@ CONNECT_TIMEOUT = 10  # seconds to reach the server
 # The server sends a space every 5 s while it holds the poll (when it says so in X-Thuiswatts-Adem): a connection that
 # sends nothing for this long is dead, and is given up long before the poll's whole time-out.
 ADEM_READ_TIMEOUT = 15
+ADEM_BEWEZEN = 3  # seconds between head and end of an answer that prove the server's spaces reach us one by one
 STILTE_MELD = 60  # seconds without a good report after which the next report says how long, how often and why
 IDLE_CHECK = 5  # seconds between checks while the off-switch is off
 PUSH_DELAY = 1.0  # seconds after a change before the report goes out (several changes, one report)

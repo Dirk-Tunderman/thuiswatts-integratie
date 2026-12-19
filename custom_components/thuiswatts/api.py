@@ -78,6 +78,7 @@ from .const import (
     RETRY_DELAYS,
     CONNECT_TIMEOUT,
     ADEM_READ_TIMEOUT,
+    ADEM_BEWEZEN,
     STILTE_MELD,
     SERVICE_TIMEOUT,
     SERVICE_UPDATE,
@@ -862,9 +863,10 @@ class Connection:
             if resp.status >= 400:
                 raise _ServerStatus(resp.status)
             adem = bool(resp.headers.get("X-Thuiswatts-Adem")) and not direct
-            if not direct:
-                self._adem = adem
+            if not adem and not direct:
+                self._adem = False
             if adem:
+                kop = time.monotonic()
                 raw = b""
                 while True:
                     try:
@@ -875,6 +877,10 @@ class Connection:
                     if not chunk:
                         break
                     raw += chunk
+                # only an answer that really came in over time proves the spaces pass every proxy on the way; one that
+                # came at once keeps what was known (a proxy that holds the answer back would make a bounded head fail)
+                if time.monotonic() - kop >= ADEM_BEWEZEN:
+                    self._adem = True
                 data = json.loads(raw)
             else:
                 data = await resp.json(content_type=None)
