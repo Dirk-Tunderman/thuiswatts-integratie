@@ -11,6 +11,7 @@ from __future__ import annotations
 import asyncio
 import json
 import re
+import time
 from enum import Enum
 from contextlib import suppress
 import logging
@@ -33,7 +34,7 @@ from homeassistant.helpers.config_entry_oauth2_flow import OAuth2Session
 from homeassistant.helpers.event import async_call_later
 from homeassistant.helpers.icon import async_get_icons
 
-from .bediening import BEDIEN_WAIT, COMMAND_BEDIEN, TABLE_DOMAINS, bedien_refusal, confirmation, report_fields
+from .bediening import COMMAND_BEDIEN, TABLE_DOMAINS, bedien_refusal, confirmation, report_fields
 from .bijwerken import find_addon, update_and_start
 from .ontdekt import COMMAND_TOEVOEGEN, Ontdekker
 from .lezen import enable_default_off
@@ -67,6 +68,8 @@ from .const import (
     PATH_OPHALEN,
     POLL_TIMEOUT,
     PUSH_DELAY,
+    PUSH_DELAY_TIK,
+    TIK_RECENT,
     PUSH_DOMAINS,
     PUSH_TIMEOUT,
     REFUSED_DOMAINS,
@@ -608,6 +611,10 @@ class Connection:
         self.samsung = SamsungManager(hass)
         # Gevonden in je huis (DIR-2090): the devices HA discovered; a member's tap walks HA's own flow, backup first
         self.ontdekt = Ontdekker(hass, self._schedule_push)
+        # Commands run beside the poll (DIR-2127), one at a time per device in the order they came: a slow or offline
+        # lamp no longer holds up the next tap, nor the poll that brings it. Per device: the moment of its last command.
+        self._opdracht_locks: dict[str, asyncio.Lock] = {}
+        self._getikt: dict[str, float] = {}
 
     def set_remote_enabled(self, enabled: bool) -> None:
         """Called by the switch."""
@@ -676,7 +683,24 @@ class Connection:
                 _LOGGER.info("Connection with Thuiswatts restored")
                 self._failing = False
             for command in commands[:MAX_COMMANDS]:
+                self._start(command)
+
+    @callback
+    def _start(self, command: Any) -> None:
+        """Run one command as its own task (DIR-2127), after the commands for the same device that came before it."""
+        key = "_"
+        if isinstance(command, dict):
+            for field in ("entity_id", "machine"):
+                if isinstance(command.get(field), str):
+                    key = command[field]
+                    break
+        lock = self._opdracht_locks.setdefault(key, asyncio.Lock())
+
+        async def run() -> None:
+            async with lock:
                 await self._execute(command)
+
+        self.entry.async_create_background_task(self.hass, run(), f"{DOMAIN} opdracht {self.entry.entry_id}")
 
     @callback
     def _on_entity_registry(self, event: Event) -> None:
@@ -698,13 +722,18 @@ class Connection:
         entry = er.async_get(self.hass).async_get(entity_id)
         if entry is not None and entry.platform == DOMAIN:
             return  # our own switch
+        if time.monotonic() < self._getikt.get(entity_id, 0):
+            # the result of our own command (DIR-2127): the app shows the tap and waits for this report
+            self._cancel_push()
+            self._schedule_push(PUSH_DELAY_TIK)
+            return
         self._schedule_push()
 
     @callback
-    def _schedule_push(self) -> None:
+    def _schedule_push(self, delay: float = PUSH_DELAY) -> None:
         if not self.remote_enabled or self._failing or self._push_handle is not None:
             return
-        self._push_handle = async_call_later(self.hass, PUSH_DELAY, self._push_now)
+        self._push_handle = async_call_later(self.hass, delay, self._push_now)
 
     @callback
     def _push_now(self, _now: Any) -> None:
@@ -726,7 +755,7 @@ class Connection:
         try:
             commands = await self._poll(direct=True)
             for command in commands[:MAX_COMMANDS]:
-                await self._execute(command)
+                self._start(command)
         except Exception as err:  # noqa: BLE001 - the long poll stays the way in; this is only sooner
             _LOGGER.debug("Thuiswatts report on a change failed (%s)", type(err).__name__)
         finally:
@@ -1046,22 +1075,21 @@ class Connection:
         domain = entity_id.split(".", 1)[0]
         reached = confirmation(domain, service, data)
         failed = False
+        self._getikt[entity_id] = time.monotonic() + TIK_RECENT
         try:
             async with asyncio.timeout(SERVICE_TIMEOUT):
                 await self.hass.services.async_call(domain, service, {**data, "entity_id": entity_id}, blocking=True)
         except Exception as err:  # noqa: BLE001 - any failure is reported as refused
             _LOGGER.warning("Thuiswatts command %s for %s failed: %s", command_id, entity_id, err)
             failed = True
-        if not failed and reached is not None:
-            for _ in range(int(BEDIEN_WAIT / 0.2)):
-                state = self.hass.states.get(entity_id)
-                if state is not None and reached(state):
-                    break
-                await asyncio.sleep(0.2)
+        # DIR-2127: the answer goes as soon as Home Assistant took the command. Until 0.3.5 it waited up to 8 s for the
+        # device to show it, and the next command waited behind it (Joost 19-12: a lamp 6 to 18 s). The state only
+        # when HA already shows it (or the device is gone); otherwise none, and the report on the change brings it.
         state = self.hass.states.get(entity_id)
+        shown = state is not None and (failed or reached is None or reached(state) or state.state == "unavailable")
         await self._report_done(
             command_id,
-            state.state if state else None,
+            state.state if shown else None,
             _number(state.attributes.get("brightness")) if state and domain == COMMAND_DOMAIN else None,
             refused=failed,
             ba=report_fields(state)["ba"] if state else None,
