@@ -411,6 +411,7 @@ api.Connection._report_done = report_done
 conn = api.Connection.__new__(api.Connection)
 conn.hass = hass
 conn.remote_enabled = True
+conn._getikt = {}
 STATES["switch.stuk"] = st("switch.stuk", "off")
 
 
@@ -489,3 +490,61 @@ assert C("cover", "set_cover_tilt_position", {"tilt_position": 20})(st("c.x", "o
 assert not C("media_player", "volume_set", {"volume_level": 0.4})(st("m.x", "on", volume_level=0.3))
 assert C("water_heater", "set_away_mode", {"away_mode": True})(st("w.x", "eco", away_mode="on"))
 print("ok wachten")
+
+# --- DIR-2127 (Joost 19-12: a lamp 1-4 s, the logbook 6-18 s): no wait for the device, commands beside each other ---
+import time as _time  # noqa: E402
+
+
+class Traag:
+    """A device that takes the command but shows its new state only later (as many Zigbee and MQTT lamps do)."""
+
+    def __init__(self, hass, slow=None, delay=0.0):
+        self.hass, self.slow, self.delay, self.order = hass, slow or set(), delay, []
+
+    async def async_call(self, domain, service, data, blocking=False):
+        eid = data["entity_id"]
+        self.order.append(("start", eid, service))
+        if eid in self.slow:
+            await asyncio.sleep(self.delay)  # HA's own call to the device takes this long
+        self.order.append(("klaar", eid, service))
+
+
+DONE.clear()
+STATES["light.traag"] = st("light.traag", "off", supported_color_modes=["onoff"])
+STATES["light.snel"] = st("light.snel", "off", supported_color_modes=["onoff"])
+STATES["light.weg"] = st("light.weg", "unavailable", supported_color_modes=["onoff"])
+conn.remote_enabled = True
+conn.hass = hass
+traag = Traag(hass, slow={"light.traag"}, delay=0.5)
+hass.services = traag
+
+
+async def run2():
+    t0 = _time.monotonic()
+    await conn._execute(bedien("t1", "light.snel", "turn_on", {}))  # HA took it, the lamp did not show it yet
+    assert _time.monotonic() - t0 < 0.3, "no wait for the device any more (was up to 8 s)"
+    await conn._execute(bedien("t2", "light.weg", "turn_on", {}))  # the lamp is offline: that is said at once
+
+    # beside each other: a slow lamp does not hold the next one; the same lamp keeps the order of the taps
+    tasks = []
+    conn._opdracht_locks = {}
+    conn.entry = NS(entry_id="e", async_create_background_task=lambda h, coro, name: tasks.append(asyncio.ensure_future(coro)))
+    t0 = _time.monotonic()
+    conn._start(bedien("p1", "light.traag", "turn_on", {}))
+    conn._start(bedien("p2", "light.snel", "turn_on", {}))
+    conn._start(bedien("p3", "light.traag", "turn_off", {}))
+    await asyncio.sleep(0.1)
+    assert any(d["id"] == "p2" for d in DONE), "the quick lamp answered while the slow one was still busy"
+    assert not any(d["id"] in ("p1", "p3") for d in DONE)
+    await asyncio.gather(*tasks)
+    assert _time.monotonic() - t0 < 1.4, "the slow lamp's two commands took their own time, nothing else waited"
+    slow = [o for o in traag.order if o[1] == "light.traag"]
+    assert slow == [("start", "light.traag", "turn_on"), ("klaar", "light.traag", "turn_on"), ("start", "light.traag", "turn_off"), ("klaar", "light.traag", "turn_off")], slow
+
+
+asyncio.run(run2())
+by = {d["id"]: d for d in DONE}
+assert by["t1"]["staat"] is None and by["t1"]["geweigerd"] is False, by["t1"]
+assert by["t2"]["staat"] == "unavailable", by["t2"]
+assert set(conn._getikt) >= {"light.snel", "light.traag"}
+print("ok snel: geen wachten op het apparaat, opdrachten naast elkaar, per apparaat op volgorde")

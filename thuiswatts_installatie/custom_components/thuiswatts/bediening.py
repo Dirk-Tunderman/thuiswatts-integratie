@@ -34,7 +34,6 @@ NEVER_DOMAINS = REFUSED_DOMAINS | frozenset({"siren", "update"})
 # A script that calls one of these cannot be inspected: what it runs lives elsewhere (an old-style group
 # may hold a lock or a siren, and homeassistant.turn_on on it reaches them).
 OPAQUE_DOMAINS = frozenset({"script", "automation", "group"})
-BEDIEN_WAIT = 8  # seconds for the device to show the request took effect
 COMMAND_BEDIEN = "bedien"
 
 # --- The table ----------------------------------------------------------------
@@ -520,7 +519,10 @@ def _same(shown: Any, asked: Any) -> bool:
 
 
 def confirmation(domain: str, service: str, data: dict[str, Any]) -> Any:
-    """A test on the state that shows the request took effect; None when there is nothing to wait for."""
+    """A test on the state that shows the request took effect; None when there is nothing to check.
+
+    Since 0.3.6 (DIR-2127) nothing waits on it: the answer names the state only when this test already holds.
+    """
     if domain in _NO_WAIT_DOMAINS:
         return None
     if service in _STATE_IS:

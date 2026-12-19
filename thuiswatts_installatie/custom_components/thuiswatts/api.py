@@ -11,6 +11,7 @@ from __future__ import annotations
 import asyncio
 import json
 import re
+import time
 from enum import Enum
 from contextlib import suppress
 import logging
@@ -33,7 +34,7 @@ from homeassistant.helpers.config_entry_oauth2_flow import OAuth2Session
 from homeassistant.helpers.event import async_call_later
 from homeassistant.helpers.icon import async_get_icons
 
-from .bediening import BEDIEN_WAIT, COMMAND_BEDIEN, TABLE_DOMAINS, bedien_refusal, confirmation, report_fields
+from .bediening import COMMAND_BEDIEN, TABLE_DOMAINS, bedien_refusal, confirmation, report_fields
 from .bijwerken import find_addon, update_and_start
 from .ontdekt import COMMAND_TOEVOEGEN, Ontdekker
 from .statistiek import Statistiek
@@ -68,11 +69,18 @@ from .const import (
     PATH_OPHALEN,
     POLL_TIMEOUT,
     PUSH_DELAY,
+    PUSH_DELAY_TIK,
+    TIK_RECENT,
     PUSH_DOMAINS,
     PUSH_TIMEOUT,
     REFUSED_DOMAINS,
     REPORT_VERSION,
     RETRY_DELAY,
+    RETRY_DELAYS,
+    CONNECT_TIMEOUT,
+    ADEM_READ_TIMEOUT,
+    ADEM_BEWEZEN,
+    STILTE_MELD,
     SERVICE_TIMEOUT,
     SERVICE_UPDATE,
     STATE_WAIT,
@@ -83,6 +91,10 @@ _LOGGER = logging.getLogger(__name__)
 
 class _LoggedOut(Exception):
     """The server answered 401: the resident has to log in again."""
+
+
+class AdemWeg(TimeoutError):
+    """DIR-2132: the server said it breathes, and the connection went silent: dead, given up early."""
 
 
 class _ServerStatus(Exception):
@@ -614,6 +626,14 @@ class Connection:
         # Gevonden in je huis (DIR-2090): the devices HA discovered; a member's tap walks HA's own flow, backup first
         self.ontdekt = Ontdekker(hass, self._schedule_push)
         self.statistiek = Statistiek(hass)
+        # Commands run beside the poll (DIR-2127), one at a time per device in the order they came: a slow or offline
+        # lamp no longer holds up the next tap, nor the poll that brings it. Per device: the moment of its last command.
+        self._opdracht_locks: dict[str, asyncio.Lock] = {}
+        self._getikt: dict[str, float] = {}
+        # A silence (DIR-2132): failures in a row, their kinds, since when no good report, and how late HA's own event
+        # loop ran meanwhile (a frozen HA and a dead network look the same from our server; this tells them apart).
+        self._goed()
+        self._adem = False  # the server said it breathes during the poll (X-Thuiswatts-Adem)
 
     def set_remote_enabled(self, enabled: bool) -> None:
         """Called by the switch."""
@@ -638,6 +658,7 @@ class Connection:
         self.entry.async_create_background_task(
             self.hass, self.samsung.async_run(), f"{DOMAIN} samsung {self.entry.entry_id}"
         )
+        self.entry.async_create_background_task(self.hass, self._hartslag(), f"{DOMAIN} hartslag {self.entry.entry_id}")
 
         while True:
             if not self.remote_enabled:
@@ -673,16 +694,33 @@ class Connection:
             except (ClientError, TimeoutError, ValueError, HomeAssistantError) as err:
                 await self._retry_later(type(err).__name__)
                 continue
-            except Exception:  # noqa: BLE001 - the loop must never die
+            except Exception as err:  # noqa: BLE001 - the loop must never die
                 _LOGGER.exception("Unexpected error in the Thuiswatts loop")
-                await asyncio.sleep(RETRY_DELAY)
+                await self._retry_later(type(err).__name__)
                 continue
 
             if self._failing:
                 _LOGGER.info("Connection with Thuiswatts restored")
                 self._failing = False
             for command in commands[:MAX_COMMANDS]:
+                self._start(command)
+
+    @callback
+    def _start(self, command: Any) -> None:
+        """Run one command as its own task (DIR-2127), after the commands for the same device that came before it."""
+        key = "_"
+        if isinstance(command, dict):
+            for field in ("entity_id", "machine"):
+                if isinstance(command.get(field), str):
+                    key = command[field]
+                    break
+        lock = self._opdracht_locks.setdefault(key, asyncio.Lock())
+
+        async def run() -> None:
+            async with lock:
                 await self._execute(command)
+
+        self.entry.async_create_background_task(self.hass, run(), f"{DOMAIN} opdracht {self.entry.entry_id}")
 
     @callback
     def _on_entity_registry(self, event: Event) -> None:
@@ -704,13 +742,18 @@ class Connection:
         entry = er.async_get(self.hass).async_get(entity_id)
         if entry is not None and entry.platform == DOMAIN:
             return  # our own switch
+        if time.monotonic() < self._getikt.get(entity_id, 0):
+            # the result of our own command (DIR-2127): the app shows the tap and waits for this report
+            self._cancel_push()
+            self._schedule_push(PUSH_DELAY_TIK)
+            return
         self._schedule_push()
 
     @callback
-    def _schedule_push(self) -> None:
+    def _schedule_push(self, delay: float = PUSH_DELAY) -> None:
         if not self.remote_enabled or self._failing or self._push_handle is not None:
             return
-        self._push_handle = async_call_later(self.hass, PUSH_DELAY, self._push_now)
+        self._push_handle = async_call_later(self.hass, delay, self._push_now)
 
     @callback
     def _push_now(self, _now: Any) -> None:
@@ -732,7 +775,7 @@ class Connection:
         try:
             commands = await self._poll(direct=True)
             for command in commands[:MAX_COMMANDS]:
-                await self._execute(command)
+                self._start(command)
         except Exception as err:  # noqa: BLE001 - the long poll stays the way in; this is only sooner
             _LOGGER.debug("Thuiswatts report on a change failed (%s)", type(err).__name__)
         finally:
@@ -742,13 +785,38 @@ class Connection:
             self._schedule_push()
 
     async def _retry_later(self, why: str) -> None:
-        """Log the first failure as a warning, the rest at debug; then wait."""
+        """Note the failure, log the first as a warning and the rest at debug; then wait a little, longer in a row."""
+        self._fouten_rij += 1
+        if len(self._fouten) < 6 or why in self._fouten:
+            self._fouten[why] = self._fouten.get(why, 0) + 1
+        delay = RETRY_DELAYS[min(self._fouten_rij, len(RETRY_DELAYS)) - 1]
         if not self._failing:
-            _LOGGER.warning("Thuiswatts not reachable (%s); retrying every %s s", why, RETRY_DELAY)
+            _LOGGER.warning("Thuiswatts not reachable (%s); retrying in %s s, at most every %s s", why, delay, RETRY_DELAY)
             self._failing = True
         else:
             _LOGGER.debug("Thuiswatts still not reachable (%s)", why)
-        await asyncio.sleep(RETRY_DELAY)
+        await asyncio.sleep(delay)
+
+    async def _hartslag(self) -> None:
+        """How late HA's event loop runs (DIR-2132): the longest delay since the last good report, in seconds."""
+        while True:
+            begin = time.monotonic()
+            await asyncio.sleep(1)
+            self._hing = max(self._hing, time.monotonic() - begin - 1)
+
+    def _stilte(self) -> dict[str, Any] | None:
+        """The silence to tell the server about (DIR-2132): only kinds and counts, never an address or a token."""
+        stil = time.monotonic() - self._laatst_goed
+        if stil < STILTE_MELD and not self._fouten_rij:
+            return None
+        return {"s": round(stil), "n": self._fouten_rij, "fouten": dict(self._fouten), "hing": round(self._hing, 1)}
+
+    def _goed(self) -> None:
+        """A good report: the silence is told and over."""
+        self._laatst_goed = time.monotonic()
+        self._fouten_rij = 0
+        self._fouten = {}
+        self._hing = 0.0
 
     def _headers(self) -> dict[str, str]:
         return {"Authorization": f"Bearer {self.session.token['access_token']}"}
@@ -757,7 +825,13 @@ class Connection:
         """Send the report and return the commands the server has for us.
 
         direct: a report on a change; the server answers at once instead of holding it.
+        DIR-2132: the whole round (token, report, request, answer) has one time-out, so nothing in it can hold the loop.
         """
+        total = PUSH_TIMEOUT if direct else POLL_TIMEOUT
+        async with asyncio.timeout(total + CONNECT_TIMEOUT):
+            return await self._poll_once(direct, total)
+
+    async def _poll_once(self, direct: bool, total: int) -> list[Any]:
         await self.session.async_ensure_token_valid()
         try:
             ontdekt = await self.ontdekt.report()
@@ -768,21 +842,60 @@ class Connection:
         body = build_report(self.hass, self.version, await report_icons(self.hass), self.samsung.report(), ontdekt, self.statistiek.report())
         if direct:
             body["direct"] = True
-        async with self._http.post(
-            f"{self.server}{PATH_OPHALEN}",
-            json=body,
-            headers=self._headers(),
-            timeout=ClientTimeout(total=PUSH_TIMEOUT if direct else POLL_TIMEOUT),
-        ) as resp:
+        else:
+            body["adem"] = True  # DIR-2132: ask the server to breathe while it holds this poll
+        if (stilte := self._stilte()) is not None:
+            body["stilte"] = stilte
+        # DIR-2132: a server that breathes (it said so in X-Thuiswatts-Adem) sends its head at once and then a space
+        # every few seconds: past ADEM_READ_TIMEOUT without a byte the connection is dead. An older server holds the poll
+        # in silence, so the head is only bounded while the last answer said it breathes, and a head that does not come
+        # makes the next try wait the old way (a server rolled back never locks the loop).
+        bewaakt = self._adem and not direct
+        try:
+            async with asyncio.timeout(ADEM_READ_TIMEOUT if bewaakt else None):
+                resp = await self._http.post(
+                    f"{self.server}{PATH_OPHALEN}",
+                    json=body,
+                    headers=self._headers(),
+                    timeout=ClientTimeout(total=total, connect=CONNECT_TIMEOUT, sock_connect=CONNECT_TIMEOUT),
+                )
+        except TimeoutError as err:
+            if bewaakt:
+                self._adem = False
+                raise AdemWeg from err
+            raise
+        async with resp:
             if resp.status == 401:
                 raise _LoggedOut
             if resp.status >= 400:
                 raise _ServerStatus(resp.status)
-            data = await resp.json(content_type=None)
+            adem = bool(resp.headers.get("X-Thuiswatts-Adem")) and not direct
+            if not adem and not direct:
+                self._adem = False
+            if adem:
+                kop = time.monotonic()
+                raw = b""
+                while True:
+                    try:
+                        async with asyncio.timeout(ADEM_READ_TIMEOUT):
+                            chunk = await resp.content.readany()
+                    except TimeoutError as err:
+                        raise AdemWeg from err
+                    if not chunk:
+                        break
+                    raw += chunk
+                # only an answer that really came in over time proves the spaces pass every proxy on the way; one that
+                # came at once keeps what was known (a proxy that holds the answer back would make a bounded head fail)
+                if time.monotonic() - kop >= ADEM_BEWEZEN:
+                    self._adem = True
+                data = json.loads(raw)
+            else:
+                data = await resp.json(content_type=None)
         if not isinstance(data, dict) or not isinstance(data.get("opdrachten", []), list):
             raise ValueError("unexpected answer")
         if "statistiek" in body:
             self.statistiek.verstuurd()
+        self._goed()
         return data.get("opdrachten", [])
 
     async def _execute(self, command: Any) -> None:
@@ -1056,22 +1169,21 @@ class Connection:
         domain = entity_id.split(".", 1)[0]
         reached = confirmation(domain, service, data)
         failed = False
+        self._getikt[entity_id] = time.monotonic() + TIK_RECENT
         try:
             async with asyncio.timeout(SERVICE_TIMEOUT):
                 await self.hass.services.async_call(domain, service, {**data, "entity_id": entity_id}, blocking=True)
         except Exception as err:  # noqa: BLE001 - any failure is reported as refused
             _LOGGER.warning("Thuiswatts command %s for %s failed: %s", command_id, entity_id, err)
             failed = True
-        if not failed and reached is not None:
-            for _ in range(int(BEDIEN_WAIT / 0.2)):
-                state = self.hass.states.get(entity_id)
-                if state is not None and reached(state):
-                    break
-                await asyncio.sleep(0.2)
+        # DIR-2127: the answer goes as soon as Home Assistant took the command. Until 0.3.5 it waited up to 8 s for the
+        # device to show it, and the next command waited behind it (Joost 19-12: a lamp 6 to 18 s). The state only
+        # when HA already shows it (or the device is gone); otherwise none, and the report on the change brings it.
         state = self.hass.states.get(entity_id)
+        shown = state is not None and (failed or reached is None or reached(state) or state.state == "unavailable")
         await self._report_done(
             command_id,
-            state.state if state else None,
+            state.state if shown else None,
             _number(state.attributes.get("brightness")) if state and domain == COMMAND_DOMAIN else None,
             refused=failed,
             ba=report_fields(state)["ba"] if state else None,
