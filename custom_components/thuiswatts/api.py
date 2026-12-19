@@ -75,6 +75,10 @@ from .const import (
     REFUSED_DOMAINS,
     REPORT_VERSION,
     RETRY_DELAY,
+    RETRY_DELAYS,
+    CONNECT_TIMEOUT,
+    ADEM_READ_TIMEOUT,
+    STILTE_MELD,
     SERVICE_TIMEOUT,
     SERVICE_UPDATE,
     STATE_WAIT,
@@ -85,6 +89,10 @@ _LOGGER = logging.getLogger(__name__)
 
 class _LoggedOut(Exception):
     """The server answered 401: the resident has to log in again."""
+
+
+class AdemWeg(TimeoutError):
+    """DIR-2132: the server said it breathes, and the connection went silent: dead, given up early."""
 
 
 class _ServerStatus(Exception):
@@ -615,6 +623,10 @@ class Connection:
         # lamp no longer holds up the next tap, nor the poll that brings it. Per device: the moment of its last command.
         self._opdracht_locks: dict[str, asyncio.Lock] = {}
         self._getikt: dict[str, float] = {}
+        # A silence (DIR-2132): failures in a row, their kinds, since when no good report, and how late HA's own event
+        # loop ran meanwhile (a frozen HA and a dead network look the same from our server; this tells them apart).
+        self._goed()
+        self._adem = False  # the server said it breathes during the poll (X-Thuiswatts-Adem)
 
     def set_remote_enabled(self, enabled: bool) -> None:
         """Called by the switch."""
@@ -639,6 +651,7 @@ class Connection:
         self.entry.async_create_background_task(
             self.hass, self.samsung.async_run(), f"{DOMAIN} samsung {self.entry.entry_id}"
         )
+        self.entry.async_create_background_task(self.hass, self._hartslag(), f"{DOMAIN} hartslag {self.entry.entry_id}")
 
         while True:
             if not self.remote_enabled:
@@ -674,9 +687,9 @@ class Connection:
             except (ClientError, TimeoutError, ValueError, HomeAssistantError) as err:
                 await self._retry_later(type(err).__name__)
                 continue
-            except Exception:  # noqa: BLE001 - the loop must never die
+            except Exception as err:  # noqa: BLE001 - the loop must never die
                 _LOGGER.exception("Unexpected error in the Thuiswatts loop")
-                await asyncio.sleep(RETRY_DELAY)
+                await self._retry_later(type(err).__name__)
                 continue
 
             if self._failing:
@@ -765,13 +778,38 @@ class Connection:
             self._schedule_push()
 
     async def _retry_later(self, why: str) -> None:
-        """Log the first failure as a warning, the rest at debug; then wait."""
+        """Note the failure, log the first as a warning and the rest at debug; then wait a little, longer in a row."""
+        self._fouten_rij += 1
+        if len(self._fouten) < 6 or why in self._fouten:
+            self._fouten[why] = self._fouten.get(why, 0) + 1
+        delay = RETRY_DELAYS[min(self._fouten_rij, len(RETRY_DELAYS)) - 1]
         if not self._failing:
-            _LOGGER.warning("Thuiswatts not reachable (%s); retrying every %s s", why, RETRY_DELAY)
+            _LOGGER.warning("Thuiswatts not reachable (%s); retrying in %s s, at most every %s s", why, delay, RETRY_DELAY)
             self._failing = True
         else:
             _LOGGER.debug("Thuiswatts still not reachable (%s)", why)
-        await asyncio.sleep(RETRY_DELAY)
+        await asyncio.sleep(delay)
+
+    async def _hartslag(self) -> None:
+        """How late HA's event loop runs (DIR-2132): the longest delay since the last good report, in seconds."""
+        while True:
+            begin = time.monotonic()
+            await asyncio.sleep(1)
+            self._hing = max(self._hing, time.monotonic() - begin - 1)
+
+    def _stilte(self) -> dict[str, Any] | None:
+        """The silence to tell the server about (DIR-2132): only kinds and counts, never an address or a token."""
+        stil = time.monotonic() - self._laatst_goed
+        if stil < STILTE_MELD and not self._fouten_rij:
+            return None
+        return {"s": round(stil), "n": self._fouten_rij, "fouten": dict(self._fouten), "hing": round(self._hing, 1)}
+
+    def _goed(self) -> None:
+        """A good report: the silence is told and over."""
+        self._laatst_goed = time.monotonic()
+        self._fouten_rij = 0
+        self._fouten = {}
+        self._hing = 0.0
 
     def _headers(self) -> dict[str, str]:
         return {"Authorization": f"Bearer {self.session.token['access_token']}"}
@@ -780,7 +818,13 @@ class Connection:
         """Send the report and return the commands the server has for us.
 
         direct: a report on a change; the server answers at once instead of holding it.
+        DIR-2132: the whole round (token, report, request, answer) has one time-out, so nothing in it can hold the loop.
         """
+        total = PUSH_TIMEOUT if direct else POLL_TIMEOUT
+        async with asyncio.timeout(total + CONNECT_TIMEOUT):
+            return await self._poll_once(direct, total)
+
+    async def _poll_once(self, direct: bool, total: int) -> list[Any]:
         await self.session.async_ensure_token_valid()
         try:
             ontdekt = await self.ontdekt.report()
@@ -790,19 +834,53 @@ class Connection:
         body = build_report(self.hass, self.version, await report_icons(self.hass), self.samsung.report(), ontdekt)
         if direct:
             body["direct"] = True
-        async with self._http.post(
-            f"{self.server}{PATH_OPHALEN}",
-            json=body,
-            headers=self._headers(),
-            timeout=ClientTimeout(total=PUSH_TIMEOUT if direct else POLL_TIMEOUT),
-        ) as resp:
+        else:
+            body["adem"] = True  # DIR-2132: ask the server to breathe while it holds this poll
+        if (stilte := self._stilte()) is not None:
+            body["stilte"] = stilte
+        # DIR-2132: a server that breathes (it said so in X-Thuiswatts-Adem) sends its head at once and then a space
+        # every few seconds: past ADEM_READ_TIMEOUT without a byte the connection is dead. An older server holds the poll
+        # in silence, so the head is only bounded while the last answer said it breathes, and a head that does not come
+        # makes the next try wait the old way (a server rolled back never locks the loop).
+        bewaakt = self._adem and not direct
+        try:
+            async with asyncio.timeout(ADEM_READ_TIMEOUT if bewaakt else None):
+                resp = await self._http.post(
+                    f"{self.server}{PATH_OPHALEN}",
+                    json=body,
+                    headers=self._headers(),
+                    timeout=ClientTimeout(total=total, connect=CONNECT_TIMEOUT, sock_connect=CONNECT_TIMEOUT),
+                )
+        except TimeoutError as err:
+            if bewaakt:
+                self._adem = False
+                raise AdemWeg from err
+            raise
+        async with resp:
             if resp.status == 401:
                 raise _LoggedOut
             if resp.status >= 400:
                 raise _ServerStatus(resp.status)
-            data = await resp.json(content_type=None)
+            adem = bool(resp.headers.get("X-Thuiswatts-Adem")) and not direct
+            if not direct:
+                self._adem = adem
+            if adem:
+                raw = b""
+                while True:
+                    try:
+                        async with asyncio.timeout(ADEM_READ_TIMEOUT):
+                            chunk = await resp.content.readany()
+                    except TimeoutError as err:
+                        raise AdemWeg from err
+                    if not chunk:
+                        break
+                    raw += chunk
+                data = json.loads(raw)
+            else:
+                data = await resp.json(content_type=None)
         if not isinstance(data, dict) or not isinstance(data.get("opdrachten", []), list):
             raise ValueError("unexpected answer")
+        self._goed()
         return data.get("opdrachten", [])
 
     async def _execute(self, command: Any) -> None:

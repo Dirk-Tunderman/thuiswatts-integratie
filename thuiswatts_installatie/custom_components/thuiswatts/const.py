@@ -17,7 +17,15 @@ PATH_KLAAR = "/api/assistent/ha/klaar"
 
 REPORT_VERSION = 3
 POLL_TIMEOUT = 40  # seconds; the server holds a request up to 25 s
-RETRY_DELAY = 20  # seconds after a network error, 5xx or bad JSON
+RETRY_DELAY = 20  # seconds: the longest wait after a network error, 5xx or bad JSON
+# DIR-2132 (Huis Joost 19-12: silent in stretches of ~15.5 min): after a failure try again soon, a little later each
+# time in a row, never longer than RETRY_DELAY; every try on a new connection (aiohttp drops one that failed).
+RETRY_DELAYS = (2, 5, 10, RETRY_DELAY)
+CONNECT_TIMEOUT = 10  # seconds to reach the server
+# The server sends a space every 5 s while it holds the poll (when it says so in X-Thuiswatts-Adem): a connection that
+# sends nothing for this long is dead, and is given up long before the poll's whole time-out.
+ADEM_READ_TIMEOUT = 15
+STILTE_MELD = 60  # seconds without a good report after which the next report says how long, how often and why
 IDLE_CHECK = 5  # seconds between checks while the off-switch is off
 PUSH_DELAY = 1.0  # seconds after a change before the report goes out (several changes, one report)
 # DIR-2127: a device switched by our own command is reported sooner (the app shows the tap and waits for this report)
