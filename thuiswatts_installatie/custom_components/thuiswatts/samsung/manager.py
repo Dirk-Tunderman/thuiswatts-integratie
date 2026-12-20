@@ -1,17 +1,25 @@
-"""Keep the house's Samsung washers and dryers in view, over the local network.
+"""Keep the house's Samsung appliances in view, over the local network.
 
-Our own code (P8). A background job on the connection discovers the machines
-(no IP from the resident), reads each one, and keeps a small snapshot that
-build_report sends as the "samsung" field. It also runs one kind of command:
-start, pause or stop, through the machine's own operating state, after the
-server's allowlist and only while Smart Control is on. Reading never changes
-the machine; the three commands are the only writes, each on the resident's tap.
+Our own code (P8). A background job on the connection finds the appliances two ways
+(no IP from the resident, P2/P7) and reads each one, keeping a small snapshot that
+build_report sends as the "samsung" field:
+
+  - OCF multicast (DIR-2075);
+  - per IP, the localthings way (DIR-2206): over the IPs HA already knows (its own
+    subnets, bounded) it sweeps the localthings port range with a cheap liveness probe,
+    then reads the live ones over DTLS — this finds an appliance that stays silent on
+    multicast but answers on its own address.
+
+DIR-2206 reads every Samsung household appliance localthings knows (washer, dryer, airco,
+fridge, oven, dishwasher and more), not just laundry, and never sends a command. The
+read is view-only. control() (DIR-2075) stays but is not part of this ticket's scope.
 """
 
 from __future__ import annotations
 
 import asyncio
 from contextlib import suppress
+import ipaddress
 import logging
 import time
 from typing import Any
@@ -24,22 +32,25 @@ from .client import ACTIONS, SamsungClient, SamsungError
 
 _LOGGER = logging.getLogger(__name__)
 
-REFRESH_SECONDS = 60  # between full reads of the machines
-CONNECT_TIMEOUT = 20  # a whole read of one machine
-MAX_MACHINES = 8
+REFRESH_SECONDS = 60  # between full reads of the appliances
+CONNECT_TIMEOUT = 20  # a whole read of one appliance
+MAX_MACHINES = 16
+MAX_SUBNET_HOSTS = 256  # a /24's worth per adapter; a wider subnet is clipped to this
 
 
 class SamsungManager:
-    """Discovers, reads and (on request) controls the house's Samsung laundry."""
+    """Finds, reads and (on request, DIR-2075) controls the house's Samsung appliances."""
 
     def __init__(self, hass: HomeAssistant) -> None:
         self.hass = hass
         self._identity = Identity(hass)
         self._loaded = False
         self._snapshot: dict[str, Any] = {"gezocht": None, "machines": []}
-        self._addr: dict[str, tuple[str, int]] = {}  # machine id -> (host, port)
+        self._addr: dict[str, tuple[str, int]] = {}  # appliance id -> (host, port)
         self._lock = asyncio.Lock()
         self._enabled = True
+        self.extra_ips: list[str] = []  # addresses to probe besides the subnets (tests, future)
+        self.probe_ports: tuple[int, ...] = discovery.PROBE_PORTS
 
     def set_enabled(self, enabled: bool) -> None:
         """Mirror the resident's off-switch: no network while remote control is off."""
@@ -60,7 +71,7 @@ class SamsungManager:
             await asyncio.sleep(REFRESH_SECONDS)
 
     async def async_refresh(self) -> None:
-        """Discover the machines and read each one into the snapshot."""
+        """Find the appliances (multicast + per IP) and read each one into the snapshot."""
         if not self._loaded:
             await self._identity.async_load()
             self._loaded = True
@@ -70,34 +81,97 @@ class SamsungManager:
             try:
                 devices = await discovery.discover(v4_addresses=v4, v6_scopes=v6, diagnosis=diagnosis)
             except Exception as err:  # noqa: BLE001 - no machines rather than a crash
-                _LOGGER.debug("Samsung discovery failed (%s)", type(err).__name__)
+                _LOGGER.debug("Samsung multicast discovery failed (%s)", type(err).__name__)
                 devices = []
                 diagnosis = {"f": [type(err).__name__[:30]]}
+
+            # Per IP (DIR-2206): the addresses HA knows, swept cheaply, then read over DTLS.
+            by_addr: dict[tuple[str, int], str | None] = {(d["host"], d["port"]): d.get("di") for d in devices}
+            per_ip = {"hosts": 0, "live": 0, "found": 0}
+            try:
+                live = await self._per_ip_candidates()
+                per_ip["hosts"] = self._last_host_count
+                per_ip["live"] = len(live)
+                for host, port in live:
+                    by_addr.setdefault((host, port), None)  # read below; multicast wins a dup di
+            except Exception as err:  # noqa: BLE001
+                _LOGGER.debug("Samsung per-IP sweep failed (%s)", type(err).__name__)
+
             machines: list[dict[str, Any]] = []
             self._addr = {}
-            for device in devices[:MAX_MACHINES]:
-                entry = await self._read_one(device["host"], device["port"])
+            seen_di: set[str] = set()
+            for (host, port) in list(by_addr)[:MAX_MACHINES]:
+                entry = await self._read_one(host, port)
+                di = entry.get("di")
+                if di and di in seen_di:
+                    continue  # the same appliance found by both routes
+                if di:
+                    seen_di.add(di)
+                    self._addr[di] = (host, port)
+                if entry.get("s") == "gekoppeld" and (host, port) not in {(d["host"], d["port"]) for d in devices}:
+                    per_ip["found"] += 1
                 machines.append(entry)
-                if entry.get("di"):
-                    self._addr[entry["di"]] = (device["host"], device["port"])
-            self._snapshot = {"gezocht": _now(), "machines": machines, "zoek": diagnosis}
+            zoek = {**diagnosis, "ip": {"n": per_ip["hosts"], "al": per_ip["live"], "ig": per_ip["found"]}}
+            self._snapshot = {"gezocht": _now(), "machines": machines, "zoek": zoek}
 
     async def _interfaces(self) -> tuple[list[str] | None, list[int] | None]:
         """The IPv4 addresses and IPv6 interface indexes HA itself uses (its network settings).
         None means: let discovery use the default interface (IPv4) or every interface (IPv6)."""
-        try:
-            from homeassistant.components import network  # noqa: PLC0415 - only inside HA
-
-            adapters = await network.async_get_adapters(self.hass)
-        except Exception:  # noqa: BLE001 - the defaults still search
+        adapters = await self._adapters()
+        if adapters is None:
             return None, None
         enabled = [a for a in adapters if a.get("enabled")]
         v4 = [ip["address"] for a in enabled for ip in a.get("ipv4") or [] if ip.get("address")]
         v6 = [a["index"] for a in enabled if a.get("index") and a.get("ipv6")]
         return v4 or None, v6 or None
 
+    async def _adapters(self) -> list[dict[str, Any]] | None:
+        try:
+            from homeassistant.components import network  # noqa: PLC0415 - only inside HA
+
+            return await network.async_get_adapters(self.hass)
+        except Exception:  # noqa: BLE001
+            return None
+
+    async def _per_ip_candidates(self) -> list[tuple[str, int]]:
+        """The IPs HA knows (its own subnets + any extra), swept for a live localthings port."""
+        hosts = list(self.extra_ips)
+        hosts += self._subnet_hosts(await self._adapters())
+        self._last_host_count = len(dict.fromkeys(hosts))
+        if not hosts:
+            return []
+        return await discovery.sweep(hosts, ports=self.probe_ports)
+
+    _last_host_count = 0
+
+    def _subnet_hosts(self, adapters: list[dict[str, Any]] | None) -> list[str]:
+        """Every usable IPv4 host in HA's own subnets, clipped per adapter so a wide subnet
+        does not become a huge scan. HA's own address and the network/broadcast are left out."""
+        out: list[str] = []
+        for a in adapters or []:
+            if not a.get("enabled"):
+                continue
+            for ip in a.get("ipv4") or []:
+                addr, prefix = ip.get("address"), ip.get("network_prefix")
+                if not addr or prefix is None:
+                    continue
+                with suppress(ValueError):
+                    net = ipaddress.ip_network(f"{addr}/{prefix}", strict=False)
+                    if not isinstance(net, ipaddress.IPv4Network):
+                        continue
+                    own = ipaddress.ip_address(addr)
+                    count = 0
+                    for h in net.hosts():
+                        if h == own:
+                            continue
+                        out.append(str(h))
+                        count += 1
+                        if count >= MAX_SUBNET_HOSTS:
+                            break
+        return out
+
     async def _read_one(self, host: str, port: int) -> dict[str, Any]:
-        """Read one machine; a refusal or no answer becomes a status, never an exception."""
+        """Read one appliance; a refusal or no answer becomes a status, never an exception."""
         client = SamsungClient(host, port, self._identity.context)
         try:
             async with asyncio.timeout(CONNECT_TIMEOUT):
@@ -112,7 +186,7 @@ class SamsungManager:
             client.close()
 
     async def control(self, machine_id: str, action: str) -> dict[str, Any]:
-        """Start, pause or stop one machine. The caller has checked the allowlist already."""
+        """Start, pause or stop one appliance (DIR-2075). The caller has checked the allowlist."""
         if action not in ACTIONS:
             raise SamsungError("geweigerd", f"action {action!r}")
         addr = self._addr.get(machine_id)
@@ -128,15 +202,15 @@ class SamsungManager:
 
 
 def _wire(data: dict[str, Any], kind: str | None) -> dict[str, Any]:
-    """The compact per-machine shape the server's leesSamsung reads."""
+    """The compact per-appliance shape the server's leesSamsung reads."""
     return {
         "di": data.get("di"),
         "s": data.get("status") or "onbereikbaar",
         "r": data.get("reden"),
         "m": data.get("model"),
-        "k": kind,
-        "p": None,
+        "k": kind or data.get("kind"),
         "n": data.get("naam"),
+        "aan": data.get("aan") if isinstance(data.get("aan"), bool) else None,
         "dr": bool(data.get("draait")),
         "pa": bool(data.get("gepauzeerd")),
         "kl": bool(data.get("klaar")),
@@ -144,11 +218,13 @@ def _wire(data: dict[str, Any], kind: str | None) -> dict[str, Any]:
         "rm": data.get("resterend_min"),
         "vg": data.get("voortgang"),
         "af": data.get("afstand"),
+        "w": data.get("watt"),
+        "wh": data.get("wh"),
     }
 
 
 def _status_for(reason: str) -> str:
-    """A handshake alert about our certificate means the machine refuses us; map a few words."""
+    """A handshake alert about our certificate means the appliance refuses us; map a few words."""
     if reason in ("unknown_ca", "bad_certificate", "certificate_unknown", "unsupported_certificate", "handshake_failure", "access_denied"):
         return "weigert"
     if reason in ("protocol_version", "no_shared_cipher"):

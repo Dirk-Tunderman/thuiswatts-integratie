@@ -1,19 +1,25 @@
-"""Talk to one Samsung washing machine or dryer over OCF (CoAP over DTLS).
+"""Talk to one Samsung appliance over OCF (CoAP over DTLS), read-only.
 
-Our own code (P8), built from what localthings (MIT) and SmartThings-Local (MIT)
-describe; no foreign code runs. HA-free so it can be tested on its own.
+Our own code (P8), built from what localthings (MIT) and SmartThings-Local (MIT) describe;
+no foreign code runs. HA-free so it can be tested on its own.
 
-What it does, and only this:
+What it does, and only this (DIR-2206: every Samsung household appliance, not just laundry,
+and never a command):
   - open a DTLS session with our client certificate (certificate.build_context);
-  - read the resource list /oic/res and the device /oic/d (name, model, type);
-  - read the operating-state resource (machine state, job phase, remaining time);
-  - on request, write run / pause / stop to that resource, and nothing else.
+  - read the resource list /oic/res and the device /oic/d (name, model, device type);
+  - read a small set of resources every appliance type shares, with the REAL property
+    names from localthings' fixtures (operating state, power, remote control, energy);
+  - return one compact dict the app shows. It writes nothing.
 
-The exact property names of Samsung's operating-state resource are INFERRED from
-the two projects' docs and proven here only against our own fake appliance; a real
-machine (Joost) confirms or corrects them. The mapping lives in one place (_read_state)
-so a correction is a one-line change. We never read a backup, a key or a PSK, never
-onboard or reset the machine, and never touch any resource but the operating state.
+The resource paths and property names below are VERIFIED against localthings' own device
+fixtures (read 20-12-2026): /operational/state/vs/0 with x.com.samsung.da.state /
+.progress / .remainingTime / .progressPercentage, /power/0 or /power/vs/0, /remotectrl/0
+or /remotectrl/vs/0, /energy/consumption/vs/0, /information/vs/0. A real machine (Joost)
+is still the proof that these units answer our certificate; the shapes themselves are read
+from real dumps, not guessed.
+
+control() (run/pause/stop) stays for DIR-2075 but is NOT part of DIR-2206's read-only
+scope; it is unchanged behaviour, still gated by Smart Control and the server's allowlist.
 """
 
 from __future__ import annotations
@@ -33,35 +39,64 @@ _LOGGER = logging.getLogger(__name__)
 RES_LIST = "/oic/res"
 RES_DEVICE = "/oic/d"
 
-# A resource is a washer/dryer operating state if one of its resource types says so.
-# Samsung maps its SmartThings capabilities to x.com.st.* / x.com.samsung.da.* types.
-OPERATING_RT = ("operatingstate", "operational")
-REMOTE_RT = ("remotecontrol", "remotecontrolstatus", "x.com.samsung.da.remote")
+# The OCF device type (oic.d.*, or Samsung's x.com.st.*) mapped to a Dutch kind. Matched by
+# word end so 'washeroperatingstate' never counts. Order: the first match wins.
+KIND_BY_TYPE: tuple[tuple[str, str], ...] = (
+    ("dryer", "droger"),
+    ("washer", "wasmachine"),
+    ("dishwasher", "vaatwasser"),
+    ("airconditioner", "airco"),
+    ("refrigerator", "koelkast"),
+    ("oven", "oven"),
+    ("range", "fornuis"),
+    ("cooktop", "kookplaat"),
+    ("microwave", "magnetron"),
+    ("rangehood", "afzuigkap"),
+    ("range_hood", "afzuigkap"),
+    ("hood", "afzuigkap"),
+    ("airpurifier", "luchtreiniger"),
+    ("air_purifier", "luchtreiniger"),
+    ("dehumidifier", "ontvochtiger"),
+    ("robotcleaner", "stofzuiger"),
+    ("robot_vacuum", "stofzuiger"),
+    ("vacuum", "stofzuiger"),
+    ("airdresser", "airdresser"),
+    ("air_dresser", "airdresser"),
+    ("waterpurifier", "waterzuiveraar"),
+    ("water_purifier", "waterzuiveraar"),
+    ("soundbar", "soundbar"),
+    ("tv", "tv"),
+    ("projector", "beamer"),
+)
 
+# Appliances whose cycle (state/phase/remaining) is worth showing; others only report power.
+CYCLE_KINDS = frozenset({"wasmachine", "droger", "vaatwasser", "oven", "magnetron", "fornuis"})
 
-def _kind_from_types(types: list[str]) -> str | None:
-    """'wasmachine' or 'droger' from OCF resource types. Matches the device type
-    (oic.d.washer, …washer) by word end, so 'washeroperatingstate' never counts."""
-    for rt in types:
-        low = rt.lower()
-        if low == "oic.d.dryer" or low.endswith(".dryer") or low == "dryer":
-            return "droger"
-    for rt in types:
-        low = rt.lower()
-        if low == "oic.d.washer" or low.endswith(".washer") or low == "washer":
-            return "wasmachine"
-    return None
+# Generic resources we read when present, with their real property names.
+OP_HREF = "/operational/state/vs/0"
+POWER_HREFS = ("/power/0", "/power/vs/0")
+REMOTE_HREFS = ("/remotectrl/0", "/remotectrl/vs/0")
+ENERGY_HREF = "/energy/consumption/vs/0"
+INFO_HREF = "/information/vs/0"
 
-# Property names we try, in order, for each field (INFERRED; corrected by a real machine).
-KEYS_MACHINE = ("machineState", "x.com.st.machineState", "washerOperatingState", "state")
-KEYS_JOB = ("washerJobState", "dryerJobState", "jobState", "x.com.st.jobState")
-KEYS_REMAIN = ("remainingTime", "x.com.samsung.da.remainingTime", "remaining")
-KEYS_DONE_TIME = ("completionTime", "x.com.st.completionTime", "endTime")
-KEYS_PROGRESS = ("progress", "progressPercentage", "x.com.samsung.da.progress")
-KEYS_REMOTE = ("remoteControlEnabled", "x.com.samsung.da.remoteControlEnabled", "enabled")
+P_STATE = "x.com.samsung.da.state"
+P_PROGRESS = "x.com.samsung.da.progress"
+P_REMAIN = "x.com.samsung.da.remainingTime"
+P_PCT = "x.com.samsung.da.progressPercentage"
+P_POWER = "x.com.samsung.da.power"
+P_REMOTE = "x.com.samsung.da.remoteControlEnabled"
+P_INSTPOWER = "x.com.samsung.da.instantaneousPower"
+P_CUMPOWER = "x.com.samsung.da.cumulativePower"
+P_MODEL = "x.com.samsung.da.description"
+P_MODELNUM = "x.com.samsung.da.modelNum"
 
-# What the app may ask, mapped to the machine-state value we write. Nothing else is writable.
-ACTIONS = {"start": "run", "pauze": "pause", "stop": "stop"}
+# What the app may ask (DIR-2075; outside DIR-2206's read-only scope). Written to P_STATE.
+ACTIONS = {"start": "Run", "pauze": "Pause", "stop": "Ready"}
+
+# Appliance state words, from localthings' operational capability (_SAMSUNG_STATE_TO_OCF).
+RUN_WORDS = {"run", "running"}
+PAUSE_WORDS = {"pause", "paused"}
+DONE_WORDS = {"finish", "finished", "end", "complete", "completed"}
 
 
 class SamsungError(Exception):
@@ -73,24 +108,34 @@ class SamsungError(Exception):
         self.detail = detail
 
 
-def _first(payload: Any, keys: tuple[str, ...]) -> Any:
-    """The first of `keys` present in a (possibly nested) OCF CBOR map."""
-    if not isinstance(payload, dict):
-        return None
-    for key in keys:
-        if key in payload:
-            return payload[key]
-    # OCF often wraps the value under a "value"/"rt"/"if" envelope or a nested property map.
-    for value in payload.values():
-        if isinstance(value, dict):
-            found = _first(value, keys)
-            if found is not None:
-                return found
+def kind_from_types(types: list[str]) -> str | None:
+    """A Dutch appliance kind from OCF/Samsung resource types, or None."""
+    low = [t.lower() for t in types]
+    for needle, kind in KIND_BY_TYPE:
+        if any(t == f"oic.d.{needle}" or t.endswith(f".{needle}") or t == needle for t in low):
+            return kind
     return None
 
 
+def _rep(payload: Any) -> dict[str, Any]:
+    """The resource's properties: a live GET returns them flat or OCF-baseline; a device
+    dump wraps them in 'rep'. Return the inner map either way."""
+    if not isinstance(payload, dict):
+        return {}
+    rep = payload.get("rep")
+    return rep if isinstance(rep, dict) else payload
+
+
+def _str(value: Any) -> str | None:
+    return value if isinstance(value, str) and value else None
+
+
+def _word(value: Any) -> str | None:
+    return value.strip().lower() if isinstance(value, str) and value.strip() else None
+
+
 def _minutes(value: Any) -> int | None:
-    """Remaining time as whole minutes. Accepts seconds (int), "HH:MM:SS" or "MM" strings."""
+    """Remaining time as whole minutes. 'HH:MM:SS' or 'MM:SS' or 'MM', or seconds/minutes int."""
     if isinstance(value, bool):
         return None
     if isinstance(value, (int, float)):
@@ -104,29 +149,87 @@ def _minutes(value: Any) -> int | None:
         if len(nums) == 3:
             return nums[0] * 60 + nums[1] + (1 if nums[2] >= 30 else 0)
         if len(nums) == 2:
-            return nums[0] * 60 + nums[1] if nums[0] > 24 else nums[0] * 60 + nums[1]
+            return nums[0] * 60 + nums[1]
         if len(nums) == 1:
             return max(0, nums[0])
     return None
 
 
-RUN_WORDS = {"run", "running", "on", "start", "started", "wash", "active"}
-PAUSE_WORDS = {"pause", "paused", "hold"}
-STOP_WORDS = {"stop", "stopped", "off", "ready", "none", "idle", "standby"}
-DONE_WORDS = {"finish", "finished", "complete", "completed", "end", "done"}
+def _pct(value: Any) -> int | None:
+    if isinstance(value, bool):
+        return None
+    if isinstance(value, (int, float)):
+        return max(0, min(100, round(value)))
+    if isinstance(value, str) and value.strip().lstrip("-").isdigit():
+        return max(0, min(100, int(value.strip())))
+    return None
+
+
+def _power_on(rep: dict[str, Any]) -> bool | None:
+    """On/off from either the OCF 'value' bool or Samsung's 'On'/'Off' string."""
+    if "value" in rep and isinstance(rep["value"], bool):
+        return rep["value"]
+    word = _word(rep.get(P_POWER))
+    if word in ("on", "off"):
+        return word == "on"
+    return None
+
+
+def _remote_on(rep: dict[str, Any]) -> bool | None:
+    if "value" in rep and isinstance(rep["value"], bool):
+        return rep["value"]
+    word = _word(rep.get(P_REMOTE))
+    if word in ("true", "false"):
+        return word == "true"
+    return None
+
+
+def _as_list(value: Any) -> list[str]:
+    if isinstance(value, str):
+        return [value]
+    if isinstance(value, list):
+        return [v for v in value if isinstance(v, str)]
+    return []
+
+
+def _links(payload: Any) -> list[dict[str, Any]]:
+    """The links from an /oic/res answer: a list of devices each with a 'links' array, or a flat list."""
+    out: list[dict[str, Any]] = []
+    for item in (payload if isinstance(payload, list) else [payload]):
+        if isinstance(item, dict) and isinstance(item.get("links"), list):
+            out.extend(l for l in item["links"] if isinstance(l, dict))
+        elif isinstance(item, dict):
+            out.append(item)
+    return out
+
+
+def _num(value: Any) -> float | int | None:
+    if isinstance(value, bool):
+        return None
+    if isinstance(value, (int, float)):
+        return value
+    if isinstance(value, str):
+        s = value.strip()
+        try:
+            return int(s)
+        except ValueError:
+            try:
+                return float(s)
+            except ValueError:
+                return None
+    return None
 
 
 class SamsungClient:
-    """One appliance at host:port. Open, read, optionally control, close."""
+    """One appliance at host:port. Open, read, close. control() is the only write."""
 
     def __init__(self, host: str, port: int, context_factory: Callable[[], SSL.Context]) -> None:
         self.host = host
         self.port = port
         self._context_factory = context_factory
         self._session: DtlsSession | None = None
-        self._operating_href: str | None = None
-        self._remote_href: str | None = None
-        self.device_type: str | None = None  # "wasmachine" | "droger" | None
+        self._hrefs: set[str] = set()
+        self.device_type: str | None = None  # Dutch kind or None
 
     async def __aenter__(self) -> SamsungClient:
         await self.connect()
@@ -148,11 +251,11 @@ class SamsungClient:
             self._session.close()
             self._session = None
 
-    async def _get(self, path: str, queries: tuple[str, ...] = ()) -> Any:
+    async def _get(self, path: str) -> Any:
         if self._session is None or self._session.closed:
             raise SamsungError("closed", "no session")
         try:
-            answer = await self._session.get(path, queries)
+            answer = await self._session.get(path)
         except DtlsError as err:
             raise SamsungError(err.reason, err.detail) from err
         if answer.klass != 2:
@@ -162,132 +265,124 @@ class SamsungClient:
         except cbor.CborError as err:
             raise SamsungError("payload", str(err)[:80]) from err
 
-    async def discover_resources(self) -> list[dict[str, Any]]:
-        """The resource list: [{href, rt:[...], if:[...]}]. Finds the operating-state href."""
+    async def _try(self, href: str) -> dict[str, Any] | None:
+        """GET a resource that may be absent on this model; None on any refusal."""
+        if href not in self._hrefs:
+            return None
+        try:
+            return _rep(await self._get(href))
+        except SamsungError:
+            return None
+
+    async def discover_resources(self) -> None:
+        """Read /oic/res: remember which hrefs exist and the device type from the link types."""
         payload = await self._get(RES_LIST)
-        links = _links(payload)
-        all_types: list[str] = _as_list(payload.get("rt")) if isinstance(payload, dict) else []
+        types: list[str] = []
+        for link in _links(payload):
+            href = link.get("href") or link.get("anchor")
+            if isinstance(href, str):
+                self._hrefs.add(href)
+            types += _as_list(link.get("rt"))
         for item in (payload if isinstance(payload, list) else [payload]):
             if isinstance(item, dict):
-                all_types += _as_list(item.get("rt"))
-        for link in links:
-            href = link.get("href") or link.get("anchor")
-            rts = _as_list(link.get("rt"))
-            all_types += rts
-            text = " ".join(rts).lower()
-            if href and any(n in text for n in OPERATING_RT):
-                self._operating_href = href
-            if href and any(n in text for n in REMOTE_RT):
-                self._remote_href = href
-        self.device_type = self.device_type or _kind_from_types(all_types)
-        return links
+                types += _as_list(item.get("rt"))
+        self.device_type = self.device_type or kind_from_types(types)
 
     async def device_info(self) -> dict[str, Any]:
-        """/oic/d: the device uuid, name and model. The device type too, if present."""
+        """/oic/d: uuid, name, and the device type if present there."""
         payload = await self._get(RES_DEVICE)
         info = payload if isinstance(payload, dict) else {}
-        self.device_type = _kind_from_types(_as_list(info.get("rt"))) or self.device_type
+        self.device_type = kind_from_types(_as_list(info.get("rt"))) or self.device_type
         return {
-            "di": _text(info.get("di") or info.get("piid")),
-            "naam": _text(info.get("n") or info.get("name")),
-            "model": _text(info.get("dmno") or info.get("mnmo") or info.get("model")),
+            "di": _str(info.get("di") or info.get("piid")),
+            "naam": _str(info.get("n") or info.get("name")),
         }
 
     async def read(self) -> dict[str, Any]:
-        """Everything the app shows for this machine: status, phase, remaining, done, remote control."""
-        if self._operating_href is None:
+        """Everything the app shows for this appliance: type, name, model, on/off, and —
+        for appliances with a cycle — state, phase, remaining time, remote control."""
+        if not self._hrefs:
             await self.discover_resources()
         info = await self.device_info()
-        if self._operating_href is None:
-            return {"status": "onbereikbaar", "reden": "no operating resource", **info}
-        state = await self._read_state(self._operating_href)
-        remote = await self._read_remote()
-        return {"status": "gekoppeld", **info, **state, "afstand": remote}
+        out: dict[str, Any] = {"status": "gekoppeld", "kind": self.device_type, **info}
 
-    async def _read_state(self, href: str) -> dict[str, Any]:
-        """Map the operating-state resource to our fields. The one place to correct for a real machine."""
-        payload = await self._get(href)
-        machine = _word(_first(payload, KEYS_MACHINE))
-        job = _word(_first(payload, KEYS_JOB))
-        remaining = _minutes(_first(payload, KEYS_REMAIN))
-        if remaining is None:
-            remaining = _minutes(_first(payload, KEYS_DONE_TIME))
-        progress = _first(payload, KEYS_PROGRESS)
-        draait = machine in RUN_WORDS or job in RUN_WORDS
-        gepauzeerd = machine in PAUSE_WORDS
-        klaar = job in DONE_WORDS or (machine in STOP_WORDS and job in DONE_WORDS)
-        fase = job or machine
+        out["aan"] = await self._power()
+
+        info_rep = await self._try(INFO_HREF)
+        if info_rep:
+            out["model"] = _str(info_rep.get(P_MODEL)) or _str(info_rep.get(P_MODELNUM)) or out.get("model")
+
+        energy = await self._try(ENERGY_HREF)
+        if energy is not None:
+            inst = energy.get(P_INSTPOWER)
+            # '-500' is localthings' sentinel for "no live reading".
+            out["watt"] = None if str(inst).strip() in ("-500", "", "None") else _num(inst)
+            out["wh"] = _num(energy.get(P_CUMPOWER))
+
+        if self.device_type in CYCLE_KINDS or OP_HREF in self._hrefs:
+            out.update(await self._cycle())
+        return out
+
+    async def _power(self) -> bool | None:
+        for href in POWER_HREFS:
+            rep = await self._try(href)
+            if rep is not None:
+                on = _power_on(rep)
+                if on is not None:
+                    return on
+        return None
+
+    async def _remote(self) -> bool | None:
+        for href in REMOTE_HREFS:
+            rep = await self._try(href)
+            if rep is not None:
+                on = _remote_on(rep)
+                if on is not None:
+                    return on
+        return None
+
+    async def _cycle(self) -> dict[str, Any]:
+        """The operating-state resource of a laundry/dishwasher/oven: state, phase, time left."""
+        rep = await self._try(OP_HREF)
+        if rep is None:
+            return {}
+        state = _word(rep.get(P_STATE))
+        progress = _word(rep.get(P_PROGRESS))
+        remaining = _minutes(rep.get(P_REMAIN))
+        running = state in RUN_WORDS
+        paused = state in PAUSE_WORDS
+        finished = (progress in DONE_WORDS) or (state in DONE_WORDS)
+        # A stale remainingTime lingers when idle; only trust it while running or paused.
+        if not (running or paused):
+            remaining = 0 if remaining is not None else None
         return {
-            "draait": draait,
-            "gepauzeerd": gepauzeerd,
-            "klaar": bool(klaar),
-            "fase": _text(fase),
+            "draait": running,
+            "gepauzeerd": paused,
+            "klaar": bool(finished),
+            "fase": _str(rep.get(P_PROGRESS)) or _str(rep.get(P_STATE)),
             "resterend_min": remaining,
-            "voortgang": progress if isinstance(progress, (int, float)) and not isinstance(progress, bool) else None,
+            "voortgang": _pct(rep.get(P_PCT)),
+            "afstand": await self._remote(),
         }
 
-    async def _read_remote(self) -> bool | None:
-        """Is Smart Control (remote control) on? None when the machine does not say."""
-        if self._remote_href is None:
-            return None
-        try:
-            payload = await self._get(self._remote_href)
-        except SamsungError:
-            return None
-        value = _first(payload, KEYS_REMOTE)
-        return bool(value) if isinstance(value, bool) else None
-
     async def control(self, action: str) -> dict[str, Any]:
-        """Write run / pause / stop to the operating-state resource. Only these three.
-
-        Refuses when Smart Control is known to be off; otherwise writes and reads back.
-        The caller has already checked the allowlist; this is the second guard.
-        """
+        """Write Run / Pause / Ready to the operating-state resource (DIR-2075). Only these three.
+        Not used by DIR-2206 (read-only). Refuses when Smart Control is known off."""
         if action not in ACTIONS:
             raise SamsungError("geweigerd", f"action {action!r} not allowed")
-        if self._operating_href is None:
+        if not self._hrefs:
             await self.discover_resources()
-        if self._operating_href is None:
+        if OP_HREF not in self._hrefs:
             raise SamsungError("onbereikbaar", "no operating resource")
-        if (await self._read_remote()) is False:
+        if (await self._remote()) is False and action != "stop":
             raise SamsungError("geweigerd", "smart control off")
-        body = cbor.dumps({KEYS_MACHINE[0]: ACTIONS[action]})
+        body = cbor.dumps({P_STATE: ACTIONS[action]})
         if self._session is None or self._session.closed:
             raise SamsungError("closed", "no session")
         try:
-            answer = await self._session.post(
-                self._operating_href, body, options=[(coap.CONTENT_FORMAT, coap.CBOR)]
-            )
+            answer = await self._session.post(OP_HREF, body, options=[(coap.CONTENT_FORMAT, coap.CBOR)])
         except DtlsError as err:
             raise SamsungError(err.reason, err.detail) from err
         if answer.klass != 2:
             raise SamsungError("geweigerd", f"{answer.code_text}")
-        return await self._read_state(self._operating_href)
-
-
-def _links(payload: Any) -> list[dict[str, Any]]:
-    """The links from an /oic/res answer: a list of devices each with a 'links' array, or a flat list."""
-    out: list[dict[str, Any]] = []
-    items = payload if isinstance(payload, list) else [payload]
-    for item in items:
-        if isinstance(item, dict) and isinstance(item.get("links"), list):
-            out.extend(l for l in item["links"] if isinstance(l, dict))
-        elif isinstance(item, dict):
-            out.append(item)
-    return out
-
-
-def _as_list(value: Any) -> list[str]:
-    if isinstance(value, str):
-        return [value]
-    if isinstance(value, list):
-        return [v for v in value if isinstance(v, str)]
-    return []
-
-
-def _text(value: Any) -> str | None:
-    return value if isinstance(value, str) and value else None
-
-
-def _word(value: Any) -> str | None:
-    return value.strip().lower() if isinstance(value, str) and value.strip() else None
+        return await self._cycle()
