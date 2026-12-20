@@ -1,4 +1,4 @@
 # For the release tooling of the Thuiswatts team: how this repository is checked before a release.
 name: thuiswatts-integratie
 testing:
-  tests: "bash scripts/sync-addon.sh --check && python3 -m py_compile custom_components/thuiswatts/*.py custom_components/thuiswatts/samsung/*.py thuiswatts_installatie/custom_components/thuiswatts/*.py thuiswatts_installatie/custom_components/thuiswatts/samsung/*.py && python3 -c \"import json,glob; [json.load(open(f)) for f in glob.glob('**/*.json', recursive=True)]\" && bash -n thuiswatts_installatie/run.sh && node --test tests/*.test.mjs"
+  tests: "bash scripts/sync-addon.sh --check && python3 -m py_compile custom_components/thuiswatts/*.py custom_components/thuiswatts/samsung/*.py custom_components/thuiswatts/eufy/*.py thuiswatts_installatie/custom_components/thuiswatts/*.py thuiswatts_installatie/custom_components/thuiswatts/samsung/*.py thuiswatts_installatie/custom_components/thuiswatts/eufy/*.py && python3 -c \"import json,glob; [json.load(open(f)) for f in glob.glob('**/*.json', recursive=True)]\" && bash -n thuiswatts_installatie/run.sh && node --test tests/*.test.mjs"

@@ -9,6 +9,7 @@ long poll; the server never connects to Home Assistant and never gets an HA toke
 from __future__ import annotations
 
 import asyncio
+import base64
 import json
 import re
 import time
@@ -41,8 +42,12 @@ from .lezen import enable_default_off
 from .machine import OPTIONS, PART_DOMAINS, is_control, machine_devices
 from .media import EXPECTED as MEDIA_EXPECTED, MEDIA_DOMAIN, MEDIA_WAIT, media_refusal, volume_level
 from .samsung.manager import SamsungManager
+from .eufy.manager import ACTIES as EUFY_ACTIES, EufyManager
 from .samsung.client import SamsungError
 from .const import (
+    COMMAND_EUFY,
+    EUFY_FOTO_TIMEOUT,
+    PATH_EUFY_FOTO,
     AANZETTEN_DISABLED_BY,
     AANZETTEN_DOMAINS,
     COMMAND_AANZETTEN,
@@ -286,6 +291,7 @@ def build_report(
     icons: dict[str, Any] | None = None,
     samsung: dict[str, Any] | None = None,
     ontdekt: list[dict[str, Any]] | None = None,
+    eufy: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Build the report from the current states; called fresh for every poll.
 
@@ -510,6 +516,8 @@ def build_report(
         report["samsung"] = samsung
     if ontdekt is not None:
         report["ontdekt"] = ontdekt
+    if eufy is not None:
+        report["eufy"] = eufy  # DIR-2207: state, devices and events, never a token or a password
     return report
 
 
@@ -620,6 +628,9 @@ class Connection:
         self.samsung = SamsungManager(hass)
         # Gevonden in je huis (DIR-2090): the devices HA discovered; a member's tap walks HA's own flow, backup first
         self.ontdekt = Ontdekker(hass, self._schedule_push)
+        # Eufy (DIR-2207): log in from our app, the devices, a ring with its photo; show only (eufy/manager.py)
+        self.eufy = EufyManager(hass, self._schedule_push, hass.data.get(f"{DOMAIN}_eufy_cloud"))
+        self.eufy.set_uploader(self._upload_foto)
         # Commands run beside the poll (DIR-2127), one at a time per device in the order they came: a slow or offline
         # lamp no longer holds up the next tap, nor the poll that brings it. Per device: the moment of its last command.
         self._opdracht_locks: dict[str, asyncio.Lock] = {}
@@ -633,6 +644,7 @@ class Connection:
         """Called by the switch."""
         self.remote_enabled = enabled
         self.samsung.set_enabled(enabled)
+        self.eufy.set_enabled(enabled)
         self.switch_ready.set()
 
     async def async_run(self) -> None:
@@ -653,6 +665,7 @@ class Connection:
             self.hass, self.samsung.async_run(), f"{DOMAIN} samsung {self.entry.entry_id}"
         )
         self.entry.async_create_background_task(self.hass, self._hartslag(), f"{DOMAIN} hartslag {self.entry.entry_id}")
+        self.entry.async_create_background_task(self.hass, self.eufy.async_run(), f"{DOMAIN} eufy {self.entry.entry_id}")
 
         while True:
             if not self.remote_enabled:
@@ -832,7 +845,7 @@ class Connection:
         except Exception as err:  # noqa: BLE001 - the report goes without the discovered devices
             _LOGGER.debug("Thuiswatts could not list the discovered devices (%s)", type(err).__name__)
             ontdekt = None
-        body = build_report(self.hass, self.version, await report_icons(self.hass), self.samsung.report(), ontdekt)
+        body = build_report(self.hass, self.version, await report_icons(self.hass), self.samsung.report(), ontdekt, eufy=self.eufy.report())
         if direct:
             body["direct"] = True
         else:
@@ -907,6 +920,9 @@ class Connection:
             return
         if command.get("type") == COMMAND_SAMSUNG:
             await self._execute_samsung(command_id, command.get("machine"), command.get("actie"))
+            return
+        if command.get("type") == COMMAND_EUFY:
+            await self._execute_eufy(command_id, command.get("actie"), command.get("geheim"))
             return
         if command.get("type") == COMMAND_TOEVOEGEN:
             await self._execute_toevoegen(command_id, command.get("flow"), command.get("actie"), command.get("code"))
@@ -1041,6 +1057,39 @@ class Connection:
             return
         self.ontdekt.start(flow_id, actie, code if isinstance(code, str) else None)
         await self._report_done(command_id, "bezig", None, refused=False)
+
+    async def _execute_eufy(self, command_id: str, actie: Any, geheim: Any) -> None:
+        """A member's Eufy step (DIR-2207): log in, a captcha answer or a code (sealed in the app for this house), log
+        out, look again. Answered at once ("bezig"); the reports carry the outcome. Never a device command."""
+        reason: str | None = "remote control is switched off" if not self.remote_enabled else None
+        if reason is None:
+            reason = self.eufy.refusal(actie, geheim)
+        if reason is not None:
+            _LOGGER.warning("Refused Thuiswatts eufy %s (%s): %s", command_id, actie if actie in EUFY_ACTIES else "?", reason)
+            await self._report_done(command_id, None, None, refused=True)
+            return
+        self.eufy.start(actie, geheim)
+        await self._report_done(command_id, "bezig", None, refused=False)
+
+    async def _upload_foto(self, foto_id: str, data: bytes) -> bool:
+        """The photo of a ring to our server, in parts (its Caddy takes 64 kB per request). True when it came in whole."""
+        text = base64.b64encode(data).decode("ascii")
+        delen = [text[i:i + 45_000] for i in range(0, len(text), 45_000)] or [""]
+        if len(delen) > 12:
+            return False
+        klaar = False
+        for nr, deel in enumerate(delen):
+            await self.session.async_ensure_token_valid()
+            async with self._http.post(
+                f"{self.server}{PATH_EUFY_FOTO}",
+                json={"id": foto_id, "deel": nr, "delen": len(delen), "data": deel},
+                headers=self._headers(),
+                timeout=ClientTimeout(total=EUFY_FOTO_TIMEOUT),
+            ) as resp:
+                if resp.status >= 400:
+                    return False
+                klaar = bool((await resp.json(content_type=None) or {}).get("klaar"))
+        return klaar
 
     async def _execute_samsung(self, command_id: str, machine: Any, actie: Any) -> None:
         """Start, pause or stop a local Samsung washer/dryer (DIR-2075).

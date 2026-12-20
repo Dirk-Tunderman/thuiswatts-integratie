@@ -76,3 +76,11 @@ ENERGY_DEVICE_CLASSES = frozenset({"power", "energy", "battery"})
 ENERGY_UNITS = frozenset({"W", "kW", "Wh", "kWh", "MWh"})
 OTHER_SENSOR_DEVICE_CLASSES = frozenset({"temperature", "humidity"})
 OTHER_SENSOR_UNITS = frozenset({"%"})
+
+# Eufy (DIR-2207): log in from our app (sealed for the house), list the devices, a ring with its photo. Show only: the
+# command type "eufy" carries only the login steps; nothing in eufy/ operates a camera, doorbell, lock or alarm.
+COMMAND_EUFY = "eufy"
+PATH_EUFY_FOTO = "/api/assistent/ha/eufy/foto"
+EUFY_FOTO_TIMEOUT = 20  # seconds per part
+# TEST ONLY: `thuiswatts: eufy_cloud: http://127.0.0.1:5998` points Eufy at the fake cloud (tests/eufy_fake.py)
+CONF_EUFY_CLOUD = "eufy_cloud"

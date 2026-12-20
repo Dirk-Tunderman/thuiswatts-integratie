@@ -34,6 +34,7 @@ from homeassistant.loader import async_get_integration
 from .api import Connection
 from .const import (
     CLIENT_ID,
+    CONF_EUFY_CLOUD,
     CONF_SERVER,
     DEFAULT_SERVER,
     DOMAIN,
@@ -48,11 +49,12 @@ PLATFORMS = [Platform.SWITCH]
 # TEST ONLY: `thuiswatts: server: http://127.0.0.1:5999` in configuration.yaml
 # points the integration at a local test server. A resident never sets this.
 CONFIG_SCHEMA = vol.Schema(
-    {DOMAIN: vol.Schema({vol.Optional(CONF_SERVER): cv.url})},
+    {DOMAIN: vol.Schema({vol.Optional(CONF_SERVER): cv.url, vol.Optional(CONF_EUFY_CLOUD): cv.url})},
     extra=vol.ALLOW_EXTRA,
 )
 
 DATA_SERVER = f"{DOMAIN}_server"
+DATA_EUFY_CLOUD = f"{DOMAIN}_eufy_cloud"  # TEST ONLY (DIR-2207)
 
 # An address in the house: the same rule as the Thuiswatts server's check of the way back.
 _IN_HOUSE = re.compile(
@@ -172,6 +174,9 @@ async def async_setup(hass: HomeAssistant, config: ConfigType) -> bool:
     if server != DEFAULT_SERVER:
         _LOGGER.warning("Thuiswatts uses test server %s", server)
     hass.data[DATA_SERVER] = server
+    if eufy_cloud := config.get(DOMAIN, {}).get(CONF_EUFY_CLOUD):
+        _LOGGER.warning("Thuiswatts uses the fake Eufy cloud %s", eufy_cloud)
+        hass.data[DATA_EUFY_CLOUD] = eufy_cloud.rstrip("/")
     async_register_implementation(hass)
     return True
 
