@@ -136,7 +136,7 @@ class FakeWasher:
         elif path == "/power/vs/0":
             ans.payload = cbor.dumps({"x.com.samsung.da.power": "On" if self.power else "Off"})
         elif path == "/information/vs/0":
-            ans.payload = cbor.dumps({"x.com.samsung.da.description": self.model, "x.com.samsung.da.modelNum": f"DA_{self.model}"})
+            ans.payload = cbor.dumps({"x.com.samsung.da.description": self.model, "x.com.samsung.da.modelNum": f"DA_WM_TP2_20_COMMON|20233741|{self.model}"})
         elif path == "/energy/consumption/vs/0":
             ans.payload = cbor.dumps({"x.com.samsung.da.instantaneousPower": self.inst_power, "x.com.samsung.da.instantaneousPowerUnit": "W", "x.com.samsung.da.cumulativePower": self.cum_power, "x.com.samsung.da.cumulativeUnit": "Wh"})
         elif path == "/operational/state/vs/0" and self._is_cycle:
