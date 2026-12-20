@@ -46,6 +46,7 @@ LOGIN_GELDIG = 10 * 60  # seconds a half-finished login (captcha, code) keeps th
 FOTO_DEEL = 45_000  # base64 characters per part (the server's FOTO_DEEL)
 FOTO_MAX = 400_000  # bytes; a larger picture is not sent
 
+UITGELOGD = "Eufy heeft je uitgelogd, bijvoorbeeld omdat met dit account ergens anders is ingelogd. Log opnieuw in."
 Uploader = Callable[[str, bytes], Awaitable[bool]]
 
 
@@ -300,7 +301,8 @@ class EufyManager:
             await self._store.async_save(self._data)
             self._stop_push()
             self._cloud = None
-            self._zet("opnieuw", err.zin or "Eufy vraagt opnieuw in te loggen.")
+            # never Eufy's technical reason on the screen: the resident only needs to know what to do
+            self._zet("opnieuw", UITGELOGD)
             self._changed()
         else:
             _LOGGER.debug("Thuiswatts Eufy: %s", err.zin)
