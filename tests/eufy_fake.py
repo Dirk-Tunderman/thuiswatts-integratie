@@ -205,6 +205,21 @@ class Nep:
              "params": [{"param_type": 1101, "param_value": 64, "update_time": nu - 3 * 86400}]},
             {"device_sn": "T8520P00NEP00004", "device_name": "Achterdeur", "device_model": "T8520", "device_type": 51,
              "params": [{"param_type": 1101, "param_value": 70, "update_time": nu - 300}]},
+            # every other kind an account can hold (DIR-2207, Dirk 20-12: each one shows, an unknown one too)
+            {"device_sn": "T8910P00NEP00005", "device_name": "Bewegingsmelder gang", "device_model": "T8910", "device_type": 10, "parent_sn": "T8030P23NEP00001",
+             "params": [{"param_type": 1101, "param_value": 30, "update_time": nu - 200}]},
+            {"device_sn": "T8900P00NEP00006", "device_name": "Raam keuken", "device_model": "T8900", "device_type": 2, "parent_sn": "T8030P23NEP00001",
+             "params": [{"param_type": 1101, "param_value": 0, "update_time": nu - 400}]},
+            {"device_sn": "T8960P00NEP00007", "device_name": "Keypad", "device_model": "T8960", "device_type": 11, "parent_sn": "T8030P23NEP00001",
+             "params": [{"param_type": 1101, "param_value": 90, "update_time": nu - 500}]},
+            {"device_sn": "T8400P00NEP00008", "device_name": None, "device_model": "T8400", "device_type": 30, "p2p_did": "EUFYNEP-111111-KLMNO",
+             "params": [{"param_type": 1101, "param_value": 100, "update_time": nu - 60}]},
+            {"device_sn": "T8422P00NEP00009", "device_name": "Schijnwerper tuin", "device_model": "T8422", "device_type": 37,
+             "params": [{"param_type": 1131, "param_value": "1", "update_time": nu - 90}]},
+            {"device_sn": "T2261P00NEP00010", "device_alias_name": "Robot", "device_model": "T2261", "device_type": 0, "category": "eufy_home",
+             "params": []},
+            {"device_sn": "T9999P00NEP00011", "device_name": "Nieuw ding", "device_model": "T9999", "device_type": 99999,
+             "params": [{"param_type": 1101, "param_value": 55, "update_time": nu - 100}]},
         ]
 
     async def bel(self, request: web.Request) -> web.Response:

@@ -323,7 +323,7 @@ class EufyManager:
             gezien = a.get("gezien")
             apparaten.append({
                 "id": a["serial"], "naam": a.get("naam"), "soort": a.get("soort") or soort_van(a.get("type"), a.get("model")),
-                "model": a.get("model"), "batterij": a.get("batterij"),
+                "model": a.get("model"), "type": a.get("type") if isinstance(a.get("type"), int) else None, "batterij": a.get("batterij"),
                 "online": True if gezien and nu - gezien < ONLINE_BINNEN else None,
                 "gezien": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(gezien)) if gezien else None,
                 "station": a.get("station"),

@@ -44,6 +44,13 @@ MEDIA_MAX = 10 * 1024 * 1024
 TOKEN_WEG = re.compile(r"user_id is empty|invalid[^,]*\btoken\b|\btoken\b[^,]*(expired|error|not exist)|kicked|(?:\btoken\b|\bsession\b)[^,]*does not exist|unauthor", re.I)
 
 
+def _type(v: Any) -> int | None:
+    try:
+        return int(v)
+    except (TypeError, ValueError):
+        return None
+
+
 class EufyFout(Exception):
     """A failure towards Eufy. `opnieuw`: the session is gone (another login took it, or it expired)."""
 
@@ -293,7 +300,7 @@ class EufyCloud:
             soort = soort_van(raw.get("device_type"), raw.get("device_model"))
             uit.append({
                 "serial": sn, "naam": raw.get("device_name") or raw.get("device_alias_name") or raw.get("alias_name"),
-                "model": raw.get("device_model"), "type": raw.get("device_type"), "soort": soort,
+                "model": raw.get("device_model"), "type": _type(raw.get("device_type")), "soort": soort,
                 "batterij": batterij(raw, soort), "gezien": laatst_gezien(raw), "station": station if station != sn else None,
             })
         return uit

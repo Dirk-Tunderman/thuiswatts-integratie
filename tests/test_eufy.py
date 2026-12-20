@@ -114,9 +114,11 @@ def test_crypto() -> None:
 def test_soort() -> None:
     print("device kinds")
     for t, s in ((94, "deurbel"), (5, "deurbel"), (203, "deurbel"), (18, "homebase"), (0, "homebase"), (51, "slot"),
-                 (11, "alarm"), (19, "camera"), (30, "camera"), (126, "overig"), (None, "overig"), ("x", "overig")):
+                 (11, "alarm"), (21, "alarm"), (19, "camera"), (30, "camera"), (37, "camera"), (126, "sensor"), (10, "sensor"),
+                 (2, "sensor"), (22, "sensor"), (99999, "onbekend"), (None, "onbekend"), ("x", "onbekend")):
         check(f"type {t} is {s}", soort_van(t) == s, soort_van(t))
-    check("vacuum model is overig", soort_van(31, "T2261") == "overig")
+    check("a robot vacuum on the account", soort_van(0, "T2261") == "stofzuiger")
+    check("a light is shown as onbekend", soort_van(None, "T8L00") == "onbekend")
     check("battery from 1101", batterij({"params": [{"param_type": 1101, "param_value": "87"}]}, "deurbel") == 87)
     check("mains camera has no battery", batterij({"device_model": "T8419", "params": [{"param_type": 1101, "param_value": 100}]}, "camera") is None)
     check("homebase has no battery", batterij({"params": [{"param_type": 1101, "param_value": 50}]}, "homebase") is None)
@@ -200,7 +202,16 @@ async def test_route() -> None:
             c2.herstel(sessie)
             lijst = await c2.apparaten()
             soorten = {a["serial"]: a["soort"] for a in lijst}
-            check("four devices", len(lijst) == 4, str(soorten))
+            check("all eleven devices on the account", len(lijst) == 11, str(soorten))
+            per = {}
+            for a in lijst:
+                per.setdefault(a["soort"], []).append(a["serial"][:5])
+            print("      per soort:", json.dumps(per, sort_keys=True))
+            check("every kind", set(per) == {"homebase", "deurbel", "camera", "slot", "sensor", "alarm", "stofzuiger", "onbekend"}, str(per))
+            onb = next(a for a in lijst if a["soort"] == "onbekend")
+            check("the unknown one keeps its name, model and type", onb["naam"] == "Nieuw ding" and onb["model"] == "T9999" and onb["type"] == 99999, str(onb))
+            check("a sensor has no battery percentage (1101 is none there)", all(a["batterij"] is None for a in lijst if a["soort"] == "sensor"))
+            check("the vacuum's alias name", any(a["naam"] == "Robot" for a in lijst))
             check("doorbell, homebase, camera, lock", soorten.get("T8214P10NEP00002") == "deurbel" and soorten.get("T8030P23NEP00001") == "homebase"
                   and soorten.get("T8160P11NEP00003") == "camera" and soorten.get("T8520P00NEP00004") == "slot", str(soorten))
             deur = next(a for a in lijst if a["serial"] == "T8214P10NEP00002")
