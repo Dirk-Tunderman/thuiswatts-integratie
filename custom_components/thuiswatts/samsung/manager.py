@@ -208,6 +208,7 @@ def _wire(data: dict[str, Any], kind: str | None) -> dict[str, Any]:
         "s": data.get("status") or "onbereikbaar",
         "r": data.get("reden"),
         "m": data.get("model"),
+        "mn": data.get("mn"),
         "k": kind or data.get("kind"),
         "n": data.get("naam"),
         "aan": data.get("aan") if isinstance(data.get("aan"), bool) else None,

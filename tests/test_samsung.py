@@ -106,6 +106,7 @@ async def test_laundry() -> None:
     check("status gekoppeld", data["status"] == "gekoppeld", str(data))
     check("kind wasmachine", data["kind"] == "wasmachine", str(data.get("kind")))
     check("model over DTLS", data["model"] == "WW90T554AAE", str(data.get("model")))
+    check("board family (mn) like HA's SmartThings model", data.get("mn") == "DA_WM_TP2_20_COMMON", str(data.get("mn")))
     check("naam read", data["naam"] == "Wasmachine")
     check("power on", data["aan"] is True, str(data.get("aan")))
     check("idle: not running", data["draait"] is False, str(data))
@@ -229,6 +230,7 @@ async def test_manager_per_ip() -> None:
     check("snapshot has a machine", bool(snap and snap["machines"]), str(snap))
     m = (snap["machines"] or [{}])[0]
     check("manager read the dishwasher per IP", m.get("s") == "gekoppeld" and m.get("k") == "vaatwasser", str(m))
+    check("wire carries the board family (mn)", m.get("mn") == "DA_WM_TP2_20_COMMON", str(m.get("mn")))
     check("zoek counts the per-IP route", snap["zoek"].get("ip", {}).get("ig", 0) >= 1, str(snap["zoek"]))
     check("no address in the count", not any(a in str(snap["zoek"]) for a in ("127.0.0", str(port))), str(snap["zoek"]))
     w.stop()

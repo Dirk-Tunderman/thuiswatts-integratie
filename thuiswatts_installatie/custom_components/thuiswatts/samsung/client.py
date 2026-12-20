@@ -311,6 +311,12 @@ class SamsungClient:
         info_rep = await self._try(INFO_HREF)
         if info_rep:
             out["model"] = _str(info_rep.get(P_MODEL)) or _str(info_rep.get(P_MODELNUM)) or out.get("model")
+            # The board family before the first '|' ("DA_WM_TP2_20_COMMON"): Home Assistant's SmartThings
+            # integration names the same appliance's model exactly so (model_number.split("|")[0]), so the app
+            # can tell one machine seen both ways from two machines (DIR-2206).
+            num = _str(info_rep.get(P_MODELNUM))
+            if num and num.split("|")[0].strip():
+                out["mn"] = num.split("|")[0].strip()[:40]
 
         energy = await self._try(ENERGY_HREF)
         if energy is not None:
