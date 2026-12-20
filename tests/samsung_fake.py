@@ -1,15 +1,18 @@
-"""A fake Samsung washer/dryer that speaks the real local protocol, for tests.
+"""A fake Samsung appliance that speaks the real local protocol, for tests.
 
 Not production code. It stands up a DTLS server (pyOpenSSL) that REQUESTS a client
 certificate and does not verify it — exactly how the real appliances behave on the
-units localthings and SmartThings-Local tested — and answers CoAP/OCF over it:
-/oic/res, /oic/d, the operating-state resource and a remote-control resource, plus
-run/pause/stop writes. It can also answer the OCF multicast discovery on 5683,
-advertising its own secure endpoint, so the integration finds it with no IP typed.
+units localthings and SmartThings-Local tested — and answers CoAP/OCF over it at the
+REAL resource paths and property names from localthings' fixtures (DIR-2206):
+/oic/res, /oic/d, /operational/state/vs/0, /power/vs/0, /remotectrl/vs/0,
+/energy/consumption/vs/0, /information/vs/0, plus run/pause/stop writes. It can be any
+appliance kind (washer, dryer, airco, fridge, oven, dishwasher). It also answers the OCF
+multicast discovery, advertising its own secure endpoint, so the integration finds it with
+no IP typed.
 
-This lets the whole local route be walked headless (and on a throwaway HA) without a
-real machine. The property NAMES it uses are the ones client.py reads; a real
-machine confirms or corrects them (Joost's update is that measurement).
+This lets the whole local route be walked headless (and on a throwaway HA) without a real
+machine. The property NAMES and values are the ones from real device dumps; a real machine
+confirms that these units accept our certificate (Joost's install is that measurement).
 """
 
 from __future__ import annotations
@@ -34,6 +37,16 @@ from thuiswatts.samsung import cbor, coap, discovery  # noqa: E402
 
 MTU = 1200
 
+# kind -> (oic.d device type, is a cycle appliance)
+KIND_RT = {
+    "wasmachine": ("oic.d.washer", True),
+    "droger": ("oic.d.dryer", True),
+    "vaatwasser": ("oic.d.dishwasher", True),
+    "oven": ("oic.d.oven", True),
+    "airco": ("oic.d.airconditioner", False),
+    "koelkast": ("oic.d.refrigerator", False),
+}
+
 
 def _self_signed(cn: str) -> tuple[bytes, bytes]:
     key = ec.generate_private_key(ec.SECP256R1())
@@ -53,19 +66,22 @@ def _self_signed(cn: str) -> tuple[bytes, bytes]:
 
 
 class FakeWasher:
-    """A washer (or dryer) on 127.0.0.1:<port>, DTLS + CoAP/OCF."""
+    """A Samsung appliance on 127.0.0.1:<port>, DTLS + CoAP/OCF, real resource names."""
 
-    def __init__(self, kind: str = "wasmachine", *, model: str = "WW90T554AAE", name: str = "Wasmachine", remote: bool = True) -> None:
+    def __init__(self, kind: str = "wasmachine", *, model: str = "WW90T554AAE", name: str = "Wasmachine", remote: bool = True, power: bool = True) -> None:
         self.kind = kind
         self.model = model
         self.name = name
         self.uuid = "11111111-2222-3333-4444-555555555555"
         self.remote_enabled = remote
-        self.machine_state = "stop"
-        self.job_state = "none"
-        self.remaining = 0  # seconds
+        self.power = power
+        self.state = "Ready"      # x.com.samsung.da.state: Ready / Run / Pause
+        self.progress = "None"    # x.com.samsung.da.progress
+        self.remaining = "00:00:00"  # x.com.samsung.da.remainingTime "HH:MM:SS"
+        self.pct = "0"
+        self.inst_power = "-500"  # no live reading
+        self.cum_power = "121100"  # Wh
         self.port = 0
-        self._mcast_port = 0
         self._cert, self._key = _self_signed("fake-" + kind)
         self._peers: dict[Any, SSL.Connection] = {}
         self._ctx = self._context()
@@ -74,7 +90,6 @@ class FakeWasher:
 
     def _context(self) -> SSL.Context:
         ctx = SSL.Context(SSL.DTLS_METHOD)
-        # Request the client's certificate but accept any signer: the appliance's own behaviour.
         ctx.set_verify(SSL.VERIFY_PEER, lambda *_: True)
         ctx.use_certificate(crypto.load_certificate(crypto.FILETYPE_PEM, self._cert))
         ctx.use_privatekey(crypto.load_privatekey(crypto.FILETYPE_PEM, self._key))
@@ -82,65 +97,89 @@ class FakeWasher:
 
     # --- resource model ---
     @property
-    def _op_rt(self) -> str:
-        return "x.com.st.washeroperatingstate" if self.kind == "wasmachine" else "x.com.st.dryeroperatingstate"
+    def _dev_rt(self) -> str:
+        return KIND_RT.get(self.kind, ("oic.d.washer", True))[0]
 
     @property
-    def _dev_rt(self) -> str:
-        return "oic.d.washer" if self.kind == "wasmachine" else "oic.d.dryer"
+    def _is_cycle(self) -> bool:
+        return KIND_RT.get(self.kind, ("", False))[1]
+
+    def _res_links(self) -> list[dict[str, Any]]:
+        eps = [{"ep": f"coaps://127.0.0.1:{self.port}"}]
+        links = [
+            {"href": "/oic/d", "rt": ["oic.wk.d", self._dev_rt], "if": ["oic.if.r"], "eps": eps},
+            {"href": "/power/vs/0", "rt": ["x.com.samsung.da.power"], "if": ["oic.if.rw"], "eps": eps},
+            {"href": "/information/vs/0", "rt": ["x.com.samsung.da.information"], "if": ["oic.if.r"], "eps": eps},
+            {"href": "/energy/consumption/vs/0", "rt": ["x.com.samsung.da.energy.consumption"], "if": ["oic.if.r"], "eps": eps},
+        ]
+        if self._is_cycle:
+            links.append({"href": "/operational/state/vs/0", "rt": ["x.com.samsung.da.operation.state"], "if": ["oic.if.rw"], "eps": eps})
+            links.append({"href": "/remotectrl/vs/0", "rt": ["x.com.samsung.da.remotecontrol"], "if": ["oic.if.r"], "eps": eps})
+        return links
 
     def _operating(self) -> dict[str, Any]:
-        res = {"rt": [self._op_rt], "if": ["oic.if.rw"], "machineState": self.machine_state, "remainingTime": self.remaining}
-        res["washerJobState" if self.kind == "wasmachine" else "dryerJobState"] = self.job_state
-        return res
+        return {
+            "x.com.samsung.da.state": self.state,
+            "x.com.samsung.da.progress": self.progress,
+            "x.com.samsung.da.remainingTime": self.remaining,
+            "x.com.samsung.da.progressPercentage": self.pct,
+        }
 
     def _handle_coap(self, msg: coap.Message) -> coap.Message:
         path = msg.path
         ans = coap.Message(type=coap.ACK, code=coap.CONTENT, mid=msg.mid, token=msg.token)
         ans.add(coap.CONTENT_FORMAT, coap.CBOR)
         if path == "/oic/res":
-            ans.payload = cbor.dumps([{"di": self.uuid, "links": [
-                {"href": "/oic/d", "rt": ["oic.wk.d"], "if": ["oic.if.r"]},
-                {"href": "/washer/operatingstate", "rt": [self._op_rt], "if": ["oic.if.rw"],
-                 "eps": [{"ep": f"coaps://127.0.0.1:{self.port}"}]},
-                {"href": "/washer/remote", "rt": ["x.com.samsung.da.remotecontrolstatus"], "if": ["oic.if.r"],
-                 "eps": [{"ep": f"coaps://127.0.0.1:{self.port}"}]},
-            ], "rt": [self._dev_rt]}])
+            ans.payload = cbor.dumps([{"di": self.uuid, "links": self._res_links(), "rt": [self._dev_rt]}])
         elif path == "/oic/d":
-            ans.payload = cbor.dumps({"di": self.uuid, "n": self.name, "dmno": self.model,
-                                      "rt": ["oic.wk.d", self._dev_rt]})
-        elif path == "/washer/operatingstate":
+            ans.payload = cbor.dumps({"di": self.uuid, "n": self.name, "dmno": self.model, "rt": ["oic.wk.d", self._dev_rt]})
+        elif path == "/power/vs/0":
+            ans.payload = cbor.dumps({"x.com.samsung.da.power": "On" if self.power else "Off"})
+        elif path == "/information/vs/0":
+            ans.payload = cbor.dumps({"x.com.samsung.da.description": self.model, "x.com.samsung.da.modelNum": f"DA_{self.model}"})
+        elif path == "/energy/consumption/vs/0":
+            ans.payload = cbor.dumps({"x.com.samsung.da.instantaneousPower": self.inst_power, "x.com.samsung.da.instantaneousPowerUnit": "W", "x.com.samsung.da.cumulativePower": self.cum_power, "x.com.samsung.da.cumulativeUnit": "Wh"})
+        elif path == "/operational/state/vs/0" and self._is_cycle:
             if msg.code == coap.POST:
                 try:
                     body = cbor.loads(msg.payload)
                 except cbor.CborError:
                     body = None
-                want = body.get("machineState") if isinstance(body, dict) else None
-                if not self.remote_enabled:
+                want = body.get("x.com.samsung.da.state") if isinstance(body, dict) else None
+                if not self.remote_enabled and want != "Ready":
                     return coap.Message(type=coap.ACK, code=coap.code(4, 3), mid=msg.mid, token=msg.token)  # 4.03 Forbidden
-                if want in ("run", "pause", "stop"):
-                    self.set_machine(want)
+                if want in ("Run", "Pause", "Ready"):
+                    self.set_state(want)
                 ans.code = coap.CHANGED
             ans.payload = cbor.dumps(self._operating())
-        elif path == "/washer/remote":
-            ans.payload = cbor.dumps({"rt": ["x.com.samsung.da.remotecontrolstatus"], "remoteControlEnabled": self.remote_enabled})
+        elif path == "/remotectrl/vs/0" and self._is_cycle:
+            ans.payload = cbor.dumps({"x.com.samsung.da.remoteControlEnabled": "true" if self.remote_enabled else "false"})
         else:
             return coap.Message(type=coap.ACK, code=coap.code(4, 4), mid=msg.mid, token=msg.token)  # 4.04
         return ans
 
-    def set_machine(self, state: str) -> None:
-        self.machine_state = state
-        if state == "run":
-            self.job_state = "wash" if self.kind == "wasmachine" else "drying"
-            self.remaining = self.remaining or 3600
-        elif state == "pause":
-            self.job_state = "pause"
-        elif state == "stop":
-            self.job_state = "none"
-            self.remaining = 0
+    def set_state(self, state: str) -> None:
+        self.state = state
+        if state == "Run":
+            self.progress = "Wash" if self.kind == "wasmachine" else ("Drying" if self.kind == "droger" else "Run")
+            if self.remaining in ("00:00:00", ""):
+                self.remaining = "01:30:00"
+            self.pct = "10"
+        elif state == "Pause":
+            self.progress = "Pause"
+        elif state == "Ready":
+            self.progress = "None"
+            self.remaining = "00:00:00"
+            self.pct = "0"
+
+    def set_running(self, remaining_hhmmss: str = "01:30:00") -> None:
+        self.state = "Run"
+        self.remaining = remaining_hhmmss
+        self.progress = "Wash" if self.kind == "wasmachine" else ("Drying" if self.kind == "droger" else "Run")
+        self.pct = "40"
 
     def finish(self) -> None:
-        self.machine_state, self.job_state, self.remaining = "stop", "finish", 0
+        self.state, self.progress, self.remaining, self.pct = "Ready", "Finish", "00:00:00", "100"
 
     # --- DTLS/UDP plumbing ---
     def _conn_for(self, addr: Any) -> SSL.Connection:
@@ -193,15 +232,15 @@ class FakeWasher:
             conn.send(reply.encode())
             self._flush(conn, addr)
 
-    async def start(self, *, v6: bool = False) -> int:
+    async def start(self, *, v6: bool = False, port: int = 0) -> int:
         """Bind the DTLS server (IPv4 loopback, or every IPv6 address); return the port."""
         loop = asyncio.get_running_loop()
         if v6:
             sock = socket.socket(socket.AF_INET6, socket.SOCK_DGRAM)
-            sock.bind(("::", 0))
+            sock.bind(("::", port))
         else:
             sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-            sock.bind(("127.0.0.1", 0))
+            sock.bind(("127.0.0.1", port))
         self.port = sock.getsockname()[1]
         proto = _Server(self._on_datagram)
         self._transport, _ = await loop.create_datagram_endpoint(lambda: proto, sock=sock)
@@ -219,7 +258,7 @@ class FakeWasher:
 
     async def start_multicast_v6(self, scope: int, group: str = "ff02::158", port: int = discovery.COAP_PORT) -> None:
         """Answer OCF discovery only over IPv6 multicast, in OCF 1.x form: a flat list of
-        links with an anchor, the device type only on the /oic/d link (like a real OCF device)."""
+        links with an anchor, the device type on the /oic/d link (like a real OCF device)."""
         loop = asyncio.get_running_loop()
         sock = socket.socket(socket.AF_INET6, socket.SOCK_DGRAM)
         sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
@@ -245,13 +284,12 @@ class FakeWasher:
             eps = [{"ep": f"coaps://[::1]:{self.port}"}]
             reply.payload = cbor.dumps([
                 {"anchor": anchor, "href": "/oic/d", "rt": ["oic.wk.d", self._dev_rt], "if": ["oic.if.r"], "eps": eps},
-                {"anchor": anchor, "href": "/washer/operatingstate", "rt": [self._op_rt], "if": ["oic.if.rw"], "eps": eps},
+                {"anchor": anchor, "href": "/power/vs/0", "rt": ["x.com.samsung.da.power"], "if": ["oic.if.rw"], "eps": eps},
             ])
             self._mcast_transport.sendto(reply.encode(), addr)
             return
         reply.payload = cbor.dumps([{"di": self.uuid, "links": [
-            {"href": "/washer/operatingstate", "rt": [self._op_rt],
-             "eps": [{"ep": f"coaps://127.0.0.1:{self.port}"}]},
+            {"href": "/power/vs/0", "rt": ["x.com.samsung.da.power"], "eps": [{"ep": f"coaps://127.0.0.1:{self.port}"}]},
         ], "rt": [self._dev_rt]}])
         self._mcast_transport.sendto(reply.encode(), addr)
 

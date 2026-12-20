@@ -1,19 +1,36 @@
 """Our own client identity for talking to a Samsung appliance over DTLS.
 
-Our own code (P8). The appliance speaks OCF, whose security profile is ECDSA on
-the NIST P-256 curve with SHA-256 — so that is the curve and hash here; a larger
-curve would not be accepted by the device. We make one self-signed certificate
-with a stable UUID in its Subject (the identity localthings describes), keep it
-in Home Assistant's own storage, and reuse it every session so the appliance
-keeps seeing the same client. We never check the appliance's own certificate:
-on the units these projects tested the signer is not verified, so there is no
-chain to trust. This reads an identity; it never changes anything on the device.
+Our own code (P8), the identity localthings and SmartThings-Local (both MIT) describe;
+no foreign code runs. HA-free except the stored-identity helper at the bottom, so the
+certificate and context can be built and tested on their own.
+
+What the appliance actually checks (VERIFIED from setup_cert.py and _dtls_cert.py of
+SmartThings-Local, read 20-12-2026):
+
+  - The DTLS cipher is TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256 (0xC02B) on P-256 only,
+    so we offer exactly that and keep our key on P-256.
+  - The appliance's CertificateRequest accepts an ECDSA+SHA256 **or** an RSA+SHA256
+    client certificate; ours is ECDSA P-256 + SHA256, which is accepted.
+  - The one field the appliance's factory ACL matches on is a Samsung cloud UUID in the
+    Subject, found by TizenRT's iotivity with memmem(subject, "uuid:"). That UUID is a
+    pinned cloud identity that does not rotate (setup_cert.py), the same for every unit;
+    we put it in OU=uuid:<uuid> and CN=urn:uuid:<uuid> and in the SANs. A random UUID,
+    which this module used before, matches no ACL — the fix of DIR-2206.
+  - The signer is not checked, so the certificate is self-signed and we verify nothing
+    of the appliance's own (there is no chain to trust): the device's own choice.
+
+We make the certificate once, keep it in Home Assistant's storage, and reuse it so the
+appliance keeps seeing the same client. This reads an identity; it changes nothing on
+the device. We never read a backup, a key or a PSK.
 """
 
 from __future__ import annotations
 
 import datetime
-import uuid
+import logging
+import re
+import socket
+import ssl
 
 from cryptography import x509
 from cryptography.hazmat.primitives import hashes, serialization
@@ -21,27 +38,64 @@ from cryptography.hazmat.primitives.asymmetric import ec
 from cryptography.x509.oid import NameOID
 from OpenSSL import SSL, crypto
 
-from homeassistant.core import HomeAssistant
-from homeassistant.helpers.storage import Store
+_LOGGER = logging.getLogger(__name__)
 
 STORAGE_KEY = "thuiswatts_samsung_identity"
 STORAGE_VERSION = 1
 
+# The Samsung cloud UUID the appliances' factory ACL authorizes, pinned by the installed
+# base so it does not rotate (SmartThings-Local setup_cert.py CLIENT_UUID). This is the
+# default; fetch_cloud_uuid() can read the live value, but the constant needs no network.
+SAMSUNG_CLIENT_UUID = "ab0b0ac4-aae9-4958-a04d-8ec36fe1b2f9"
+
+SAMSUNG_CLOUD_HOST = "connect-v2.samsungiotcloud.com"
+
+# The one cipher the appliances offer. Set explicitly so a future OpenSSL default that
+# drops it cannot silently break the handshake.
+CIPHER = b"ECDHE-ECDSA-AES128-GCM-SHA256"
+
+
+def _subject(device_uuid: str) -> x509.Name:
+    """The Subject the appliance authenticates by: the uuid: token must appear in an RDN
+    (TizenRT finds it with memmem), so it goes in both OU and CN."""
+    return x509.Name(
+        [
+            x509.NameAttribute(NameOID.COUNTRY_NAME, "KR"),
+            x509.NameAttribute(NameOID.ORGANIZATION_NAME, "Samsung Electronics"),
+            x509.NameAttribute(NameOID.ORGANIZATIONAL_UNIT_NAME, f"uuid:{device_uuid}"),
+            x509.NameAttribute(NameOID.COMMON_NAME, f"urn:uuid:{device_uuid}"),
+        ]
+    )
+
 
 def generate_identity(device_uuid: str | None = None) -> tuple[str, bytes, bytes]:
-    """A fresh (uuid, cert_pem, key_pem). The uuid is the Subject CN, as OCF expects."""
-    device_uuid = device_uuid or str(uuid.uuid4())
+    """A fresh (uuid, cert_pem, key_pem), self-signed, keyed to the Samsung cloud UUID.
+
+    device_uuid defaults to the pinned SAMSUNG_CLIENT_UUID — the identity the appliance's
+    ACL grants on. The key is ECDSA P-256 (accepted by the CertificateRequest) and the
+    uuid: token sits in the Subject and the SANs.
+    """
+    device_uuid = device_uuid or SAMSUNG_CLIENT_UUID
     key = ec.generate_private_key(ec.SECP256R1())
-    name = x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, device_uuid)])
+    subject = _subject(device_uuid)
     now = datetime.datetime.now(datetime.timezone.utc)
+    san = x509.SubjectAlternativeName(
+        [
+            x509.UniformResourceIdentifier(f"urn:uuid:{device_uuid}"),
+            x509.UniformResourceIdentifier(f"uri:uuid:{device_uuid}"),
+            x509.UniformResourceIdentifier(f"uuid:{device_uuid}"),
+            x509.DNSName(device_uuid),
+        ]
+    )
     cert = (
         x509.CertificateBuilder()
-        .subject_name(name)
-        .issuer_name(name)
+        .subject_name(subject)
+        .issuer_name(subject)
         .public_key(key.public_key())
         .serial_number(x509.random_serial_number())
         .not_valid_before(now - datetime.timedelta(days=1))
         .not_valid_after(now + datetime.timedelta(days=3650))
+        .add_extension(san, critical=False)
         .sign(key, hashes.SHA256())
     )
     return (
@@ -55,44 +109,97 @@ def generate_identity(device_uuid: str | None = None) -> tuple[str, bytes, bytes
     )
 
 
-def build_context(cert_pem: bytes, key_pem: bytes) -> SSL.Context:
-    """A DTLS 1.2 client context with our certificate, verifying nothing.
+def fetch_cloud_uuid(timeout: float = 15.0) -> str | None:
+    """Read the current cloud UUID from Samsung's public gateway certificate subject.
 
-    OCF appliances request a client certificate in the handshake; we present
-    ours. We do not verify theirs (no accepted signer exists for these units),
-    so VERIFY_NONE — this is the device's own choice, not a check we bypass.
+    One TLS connection, no account and no login — only the UUID in the server cert's
+    subject is read, exactly as localthings does. Verification is off because we read a
+    field, not trust a chain. Returns None on any failure; the caller keeps the constant.
+    Blocking: call it off the event loop. Not used by default (the constant needs no net).
+    """
+    try:
+        ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+        ctx.check_hostname = False
+        ctx.verify_mode = ssl.CERT_NONE
+        with (
+            socket.create_connection((SAMSUNG_CLOUD_HOST, 443), timeout=timeout) as raw,
+            ctx.wrap_socket(raw, server_hostname=SAMSUNG_CLOUD_HOST) as tls,
+        ):
+            der = tls.getpeercert(binary_form=True)
+        if not der:
+            return None
+        cert = x509.load_der_x509_certificate(der)
+        for attr in cert.subject:
+            if attr.oid == NameOID.ORGANIZATIONAL_UNIT_NAME and isinstance(attr.value, str):
+                m = re.search(r"uuid:([0-9a-f-]+)", attr.value, re.IGNORECASE)
+                if m:
+                    return m.group(1).lower()
+    except Exception as err:  # noqa: BLE001 - the constant is the fallback
+        _LOGGER.debug("Samsung cloud UUID fetch failed (%s)", type(err).__name__)
+    return None
+
+
+def build_context(cert_pem: bytes, key_pem: bytes) -> SSL.Context:
+    """A DTLS 1.2 client context with our certificate, offering only the appliance's cipher.
+
+    OCF appliances request a client certificate in the handshake; we present ours. We do
+    not verify theirs (no accepted signer exists for these units), so VERIFY_NONE — the
+    device's own choice, not a check we bypass.
     """
     context = SSL.Context(SSL.DTLS_METHOD)  # DTLS 1.2 is what this negotiates
     context.set_verify(SSL.VERIFY_NONE, lambda *_: True)
+    with _suppress_openssl():
+        context.set_cipher_list(CIPHER)
     context.use_certificate(crypto.load_certificate(crypto.FILETYPE_PEM, cert_pem))
     context.use_privatekey(crypto.load_privatekey(crypto.FILETYPE_PEM, key_pem))
     context.check_privatekey()
     return context
 
 
-class Identity:
-    """The persistent client identity, loaded once and kept for the run."""
+class _suppress_openssl:
+    """Setting a cipher list can raise on an OpenSSL build that spells it differently;
+    the default list still contains the cipher, so a failure here is not fatal."""
 
-    def __init__(self, hass: HomeAssistant) -> None:
-        self._store: Store = Store(hass, STORAGE_VERSION, STORAGE_KEY)
+    def __enter__(self) -> None:
+        return None
+
+    def __exit__(self, exc_type, *_: object) -> bool:
+        if exc_type is not None and issubclass(exc_type, SSL.Error):
+            _LOGGER.debug("Samsung: could not pin cipher list, using the default")
+            return True
+        return False
+
+
+class Identity:
+    """The persistent client identity, loaded once and kept for the run.
+
+    An identity stored before DIR-2206 carried a random UUID in a bare CN; it is replaced
+    the first time it loads (its subject has no 'uuid:' token), so an upgraded house gets
+    the ACL identity without the resident doing anything.
+    """
+
+    def __init__(self, hass) -> None:  # hass: HomeAssistant, kept untyped so this stays HA-free to import
+        from homeassistant.helpers.storage import Store  # noqa: PLC0415 - only inside HA
+
+        self._store = Store(hass, STORAGE_VERSION, STORAGE_KEY)
         self.uuid: str | None = None
         self._cert_pem: bytes | None = None
         self._key_pem: bytes | None = None
-        self._context: SSL.Context | None = None
 
     async def async_load(self) -> None:
-        """Load the stored identity, or make and store one the first time."""
+        """Load the stored identity, making and storing one keyed to the cloud UUID the
+        first time, or when the stored one predates the ACL-UUID fix."""
         data = await self._store.async_load()
-        if not data or not all(k in data for k in ("uuid", "cert", "key")):
-            self.uuid, cert_pem, key_pem = generate_identity()
-            await self._store.async_save(
-                {"uuid": self.uuid, "cert": cert_pem.decode(), "key": key_pem.decode()}
-            )
-            self._cert_pem, self._key_pem = cert_pem, key_pem
-        else:
+        if data and all(k in data for k in ("uuid", "cert", "key")) and "uuid:" in (data.get("cert") or ""):
             self.uuid = data["uuid"]
             self._cert_pem = data["cert"].encode()
             self._key_pem = data["key"].encode()
+            return
+        self.uuid, cert_pem, key_pem = generate_identity()
+        await self._store.async_save(
+            {"uuid": self.uuid, "cert": cert_pem.decode(), "key": key_pem.decode()}
+        )
+        self._cert_pem, self._key_pem = cert_pem, key_pem
 
     def context(self) -> SSL.Context:
         """A fresh DTLS context from the loaded identity (one SSL.Connection reuses it)."""

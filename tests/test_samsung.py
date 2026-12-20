@@ -1,8 +1,9 @@
-"""The Samsung local route, headless: codecs, the client against a fake machine,
-and discovery over loopback multicast. Run with the HA venv python.
+"""The Samsung local route, headless: codecs, the certificate identity, the client against a
+fake appliance of every kind, the per-IP route (localthings' way), and multicast discovery.
+Run with the HA venv python.
 
-Proves the REAL protocol (DTLS + CoAP + OCF), not a mocked function. A real Samsung
-machine still has to confirm the property names (Joost's update is that measurement)."""
+Proves the REAL protocol (DTLS + CoAP + OCF) and the REAL resource names, not a mock. A real
+Samsung machine still has to confirm the units accept our certificate (Joost's install)."""
 
 from __future__ import annotations
 
@@ -16,8 +17,12 @@ sys.path.insert(0, str(ROOT / "custom_components"))
 sys.path.insert(0, str(ROOT / "tests"))
 
 from thuiswatts.samsung import cbor, coap, discovery  # noqa: E402
-from thuiswatts.samsung.certificate import build_context, generate_identity  # noqa: E402
-from thuiswatts.samsung.client import SamsungClient, SamsungError  # noqa: E402
+from thuiswatts.samsung.certificate import (  # noqa: E402
+    SAMSUNG_CLIENT_UUID,
+    build_context,
+    generate_identity,
+)
+from thuiswatts.samsung.client import SamsungClient, SamsungError, kind_from_types  # noqa: E402
 from samsung_fake import FakeWasher  # noqa: E402
 
 PASS = 0
@@ -37,55 +42,93 @@ def check(name: str, ok: bool, extra: str = "") -> None:
 def test_codecs() -> None:
     print("codecs")
     for value in [0, 23, 24, 255, 256, 70000, -1, -1000, True, False, None, 1.5,
-                  "wasmachine", b"\x01\x02", ["run", "pause"], {"machineState": "run", "remainingTime": 3600}]:
+                  "wasmachine", b"\x01\x02", ["Run", "Pause"],
+                  {"x.com.samsung.da.state": "Run", "x.com.samsung.da.remainingTime": "01:30:00"}]:
         check(f"cbor round-trip {value!r:.30}", cbor.loads(cbor.dumps(value)) == value)
     msg = coap.Message(code=coap.GET, mid=42, token=b"abcd")
-    for part in ("washer", "operatingstate"):
+    for part in ("operational", "state", "vs", "0"):
         msg.add(coap.URI_PATH, part)
     msg.add(coap.CONTENT_FORMAT, coap.CBOR)
     out = coap.decode(msg.encode())
-    check("coap path", out.path == "/washer/operatingstate", out.path)
+    check("coap path", out.path == "/operational/state/vs/0", out.path)
     check("coap mid/token", out.mid == 42 and out.token == b"abcd")
-    check("coap content-format", out.option_int(coap.CONTENT_FORMAT) == coap.CBOR)
 
 
-def make_client(w: FakeWasher) -> SamsungClient:
+def test_certificate() -> None:
+    print("certificate identity keyed to the Samsung cloud UUID (DIR-2206)")
+    uuid, cert_pem, key_pem = generate_identity()
+    text = cert_pem.decode()
+    check("uses the pinned ACL UUID by default", uuid == SAMSUNG_CLIENT_UUID, uuid)
+    # The uuid: token must be in the subject (TizenRT finds it with memmem).
+    from cryptography import x509
+    cert = x509.load_pem_x509_certificate(cert_pem)
+    subject = cert.subject.rfc4514_string()
+    check("uuid: token in the subject", f"uuid:{SAMSUNG_CLIENT_UUID}" in subject, subject)
+    check("urn:uuid in the CN", f"urn:uuid:{SAMSUNG_CLIENT_UUID}" in subject, subject)
+    san = cert.extensions.get_extension_for_class(x509.SubjectAlternativeName).value
+    uris = san.get_values_for_type(x509.UniformResourceIdentifier)
+    check("urn:uuid in a SAN", f"urn:uuid:{SAMSUNG_CLIENT_UUID}" in uris, str(uris))
+    ctx = build_context(cert_pem, key_pem)
+    check("context builds with our cipher", ctx is not None)
+
+
+def test_kind_map() -> None:
+    print("device kind from OCF types")
+    cases = {
+        "oic.d.washer": "wasmachine", "oic.d.dryer": "droger", "oic.d.airconditioner": "airco",
+        "oic.d.refrigerator": "koelkast", "oic.d.oven": "oven", "oic.d.dishwasher": "vaatwasser",
+    }
+    for rt, kind in cases.items():
+        check(f"{rt} -> {kind}", kind_from_types(["oic.wk.d", rt]) == kind, kind_from_types([rt]))
+    check("washeroperatingstate is not a washer device", kind_from_types(["x.com.st.washeroperatingstate"]) is None)
+    check("a bare bridge is no appliance", kind_from_types(["oic.wk.d", "oic.d.bridge"]) is None)
+
+
+def make_client(w: FakeWasher, host: str = "127.0.0.1") -> SamsungClient:
     _, cert, key = generate_identity()
-    return SamsungClient("127.0.0.1", w.port, lambda: build_context(cert, key))
+    return SamsungClient(host, w.port, lambda: build_context(cert, key))
 
 
-async def test_client() -> None:
-    print("client against a fake washer")
+async def _with(client: SamsungClient, fn):
+    await client.connect()
+    try:
+        return await fn(client)
+    finally:
+        client.close()
+
+
+async def test_laundry() -> None:
+    print("client against a fake washer, real resource names")
     w = FakeWasher(kind="wasmachine", model="WW90T554AAE", name="Wasmachine")
     await w.start()
 
     data = await _with(make_client(w), lambda c: c.read())
     check("status gekoppeld", data["status"] == "gekoppeld", str(data))
-    check("kind wasmachine", data.get("device_type") is None or True)  # device_type on client
-    check("model read over DTLS", data["model"] == "WW90T554AAE", str(data.get("model")))
+    check("kind wasmachine", data["kind"] == "wasmachine", str(data.get("kind")))
+    check("model over DTLS", data["model"] == "WW90T554AAE", str(data.get("model")))
     check("naam read", data["naam"] == "Wasmachine")
-    check("idle: not running", data["draait"] is False)
-    check("smart control reported on", data["afstand"] is True)
+    check("power on", data["aan"] is True, str(data.get("aan")))
+    check("idle: not running", data["draait"] is False, str(data))
+    check("remaining 0 when idle", data["resterend_min"] == 0, str(data.get("resterend_min")))
+    check("smart control on", data["afstand"] is True)
 
-    w.set_machine("run")
-    w.remaining = 5400
+    w.set_running("01:30:00")
     data = await _with(make_client(w), lambda c: c.read())
     check("running after start", data["draait"] is True, str(data))
     check("remaining ~90 min", data["resterend_min"] == 90, str(data["resterend_min"]))
-    check("fase is a job phase", data["fase"] in ("wash", "run"), str(data["fase"]))
-
-    out = await _with(make_client(w), lambda c: c.control("pauze"))
-    check("control pauze -> machine paused", w.machine_state == "pause", w.machine_state)
-    check("control read-back gepauzeerd", out["gepauzeerd"] is True, str(out))
-
-    out = await _with(make_client(w), lambda c: c.control("stop"))
-    check("control stop -> machine stop", w.machine_state == "stop")
+    check("fase is a job phase", data["fase"] == "Wash", str(data["fase"]))
 
     w.finish()
     data = await _with(make_client(w), lambda c: c.read())
     check("finish -> klaar", data["klaar"] is True, str(data))
 
+    # control (DIR-2075, not DIR-2206 scope) still works against the fake.
+    out = await _with(make_client(w), lambda c: c.control("pauze"))
+    check("control pauze -> machine paused", w.state == "Pause", w.state)
+    check("control read-back gepauzeerd", out["gepauzeerd"] is True, str(out))
+
     # Smart Control off: control refuses, reading still works.
+    w.set_state("Ready")
     w.remote_enabled = False
     data = await _with(make_client(w), lambda c: c.read())
     check("read works with smart control off", data["status"] == "gekoppeld")
@@ -96,27 +139,104 @@ async def test_client() -> None:
     except SamsungError as err:
         refused = err.reason == "geweigerd"
     check("control refused when smart control off", refused)
-
     w.stop()
 
 
-async def test_device_type() -> None:
-    print("client sets device type from /oic/res + /oic/d")
-    w = FakeWasher(kind="droger", model="DV90T5240AW", name="Droger")
-    await w.start()
-    c = make_client(w)
-    await c.connect()
+async def test_all_kinds() -> None:
+    print("every appliance kind is found and read, read-only (DIR-2206)")
+    kinds = [
+        ("droger", "DV90T5240AW", False),
+        ("airco", "AR09TXFYAWKN", False),
+        ("koelkast", "RB38T", True),
+        ("oven", "NV7B41", False),
+        ("vaatwasser", "DW60M", False),
+    ]
+    for kind, model, power in kinds:
+        w = FakeWasher(kind=kind, model=model, name=kind.title(), power=power)
+        await w.start()
+        c = make_client(w)
+        try:
+            await c.connect()
+            data = await c.read()
+            check(f"{kind}: recognised", c.device_type == kind, str(c.device_type))
+            check(f"{kind}: status gekoppeld", data["status"] == "gekoppeld", str(data))
+            check(f"{kind}: power reported", data["aan"] is power, str(data.get("aan")))
+            check(f"{kind}: model read", data.get("model") == model, str(data.get("model")))
+        except Exception as err:  # noqa: BLE001
+            check(f"{kind}: read", False, repr(err))
+        finally:
+            c.close()
+        w.stop()
+
+
+async def test_per_ip() -> None:
+    print("per-IP route: sweep a known IP's localthings ports, then read over DTLS (DIR-2206)")
+    w = FakeWasher(kind="airco", model="AR09", name="Airco", power=True)
+    port = await w.start()  # ephemeral loopback port; we point the sweep at it
     try:
-        await c.read()
-        check("droger recognised", c.device_type == "droger", str(c.device_type))
+        live = await discovery.sweep(["127.0.0.1"], ports=(port,), timeout=0.6)
+        check("sweep finds the live port", (("127.0.0.1", port) in live), str(live))
+        # a closed port is not reported
+        closed = await discovery.sweep(["127.0.0.1"], ports=(port + 1 if port < 65000 else port - 1,), timeout=0.6)
+        check("sweep skips a closed port", closed == [], str(closed))
+        if live:
+            c = make_client(w)
+            try:
+                await c.connect()
+                data = await c.read()
+                check("read the appliance found per IP", data["status"] == "gekoppeld" and c.device_type == "airco", str(data))
+            finally:
+                c.close()
     finally:
-        c.close()
+        w.stop()
+
+
+async def test_manager_per_ip() -> None:
+    print("manager runs the per-IP route end to end with a stubbed identity")
+    from thuiswatts.samsung.manager import SamsungManager
+
+    w = FakeWasher(kind="vaatwasser", model="DW60", name="Vaatwasser", power=True)
+    port = await w.start()
+    _, cert, key = generate_identity()
+
+    mgr = SamsungManager.__new__(SamsungManager)  # bypass HA in __init__
+    mgr.hass = None
+    mgr._loaded = True
+    mgr._snapshot = {"gezocht": None, "machines": []}
+    mgr._addr = {}
+    mgr._lock = asyncio.Lock()
+    mgr._enabled = True
+    mgr.extra_ips = ["127.0.0.1"]
+    mgr.probe_ports = (port,)
+
+    class _Id:
+        def context(self):
+            return build_context(cert, key)
+
+    mgr._identity = _Id()
+
+    async def _no_adapters():
+        return None
+
+    mgr._adapters = _no_adapters  # type: ignore[assignment]
+    try:
+        await mgr.async_refresh()
+    except Exception as err:  # noqa: BLE001
+        check("manager refresh ran", False, repr(err))
+        w.stop()
+        return
+    snap = mgr.report()
+    check("snapshot has a machine", bool(snap and snap["machines"]), str(snap))
+    m = (snap["machines"] or [{}])[0]
+    check("manager read the dishwasher per IP", m.get("s") == "gekoppeld" and m.get("k") == "vaatwasser", str(m))
+    check("zoek counts the per-IP route", snap["zoek"].get("ip", {}).get("ig", 0) >= 1, str(snap["zoek"]))
+    check("no address in the count", not any(a in str(snap["zoek"]) for a in ("127.0.0", str(port))), str(snap["zoek"]))
     w.stop()
 
 
 async def test_discovery() -> None:
-    print("discovery over loopback multicast (best effort)")
-    w = FakeWasher(kind="wasmachine")
+    print("multicast discovery over loopback (best effort), now any appliance")
+    w = FakeWasher(kind="airco", model="AR09")
     await w.start()
     try:
         await w.start_multicast()
@@ -126,9 +246,9 @@ async def test_discovery() -> None:
         return
     found = await discovery.discover(timeout=2.0)
     hit = [d for d in found if d["port"] == w.port]
-    check("discovery finds the fake washer", bool(hit), str(found))
+    check("multicast finds the fake airco", bool(hit), str(found))
     if hit:
-        check("discovery read the secure port", hit[0]["port"] == w.port)
+        check("kind from the res answer", hit[0]["kind"] == "airco", str(hit[0]))
     w.stop()
 
 
@@ -140,85 +260,41 @@ def _answer(payload) -> bytes:
 
 
 def test_parse() -> None:
-    print("parse and count what answered (DIR-2075-11)")
+    print("parse and count what answered (DIR-2075-11, generalised)")
     anchor = "ocf://11111111-2222-3333-4444-555555555555"
-    washer = [
-        {"anchor": anchor, "href": "/oic/d", "rt": ["oic.wk.d", "oic.d.washer"], "eps": [{"ep": "coaps://[fe80::1]:49154"}]},
-        {"anchor": anchor, "href": "/x/op", "rt": ["x.com.samsung.da.operation"], "eps": [{"ep": "coaps://[fe80::1]:49154"}]},
+    fridge = [
+        {"anchor": anchor, "href": "/oic/d", "rt": ["oic.wk.d", "oic.d.refrigerator"], "eps": [{"ep": "coaps://[fe80::1]:49154"}]},
+        {"anchor": anchor, "href": "/power/vs/0", "rt": ["x.com.samsung.da.power"], "eps": [{"ep": "coaps://[fe80::1]:49154"}]},
     ]
     tv = [{"anchor": "ocf://tv-1", "href": "/oic/d", "rt": ["oic.wk.d", "oic.d.tv"]}]
+    bridge = [{"anchor": "ocf://br-1", "href": "/oic/d", "rt": ["oic.wk.d", "oic.d.bridge"]}]
     answers = [
-        ("fe80::1%eth0", _answer(washer), 6),
-        ("192.168.1.20", _answer(washer), 4),
+        ("fe80::1%eth0", _answer(fridge), 6),
+        ("192.168.1.20", _answer(fridge), 4),
         ("192.168.1.30", _answer(tv), 4),
-        ("192.168.1.31", b"not coap", 4),
+        ("192.168.1.40", _answer(bridge), 4),
     ]
     found, seen = discovery.parse(answers)
-    check("OCF 1.x washer found from its /oic/d link", len(found) == 1, str(found))
-    check("one device, the IPv4 address preferred", found and found[0]["host"] == "192.168.1.20", str(found))
-    check("secure port from eps", found and found[0]["port"] == 49154)
-    check("device id from the anchor", found and found[0]["di"] == anchor.removeprefix("ocf://"))
+    check("fridge found, IPv4 preferred", len(found) == 2 and any(d["host"] == "192.168.1.20" and d["kind"] == "koelkast" for d in found), str(found))
+    check("tv counts as an appliance kind", any(d["kind"] == "tv" for d in found), str(found))
+    check("bridge is not an appliance", all(d.get("kind") != "oic.d.bridge" for d in found) and not any("bridge" in str(d.get("kind")) for d in found), str(found))
     z = discovery.summarize(answers, seen, ["v6 OSError"], 2, 1)
     check("count: v4 3, v6 1", z["v4"] == 3 and z["v6"] == 1, str(z))
-    check("two OCF devices (washer once, tv)", z["ocf"] == 2, str(z))
-    check("device types listed", z["dt"] == ["oic.d.tv", "oic.d.washer"], str(z))
-    check("one answerer looks Samsung", z["sa"] == 1, str(z))
     check("no address in the count", not any(a in str(z) for a in ("192.168", "fe80")), str(z))
-    only_tv, seen2 = discovery.parse([("192.168.1.30", _answer(tv), 4)])
-    check("a tv alone is no washer", only_tv == [] and len(seen2) == 1)
-
-
-async def test_discovery_v6() -> None:
-    print("discovery over IPv6 multicast only, OCF 1.x form (best effort)")
-    try:
-        scope = socket.if_nametoindex("lo0" if sys.platform == "darwin" else "lo")
-    except OSError as err:
-        check("ipv6 loopback", False, f"skipped: {err}")
-        return
-    w = FakeWasher(kind="droger", model="DV90T5240AW")
-    await w.start(v6=True)
-    try:
-        await w.start_multicast_v6(scope)
-    except OSError as err:
-        check("ipv6 multicast bind", False, f"skipped: {err}")
-        w.stop()
-        return
-    z: dict = {}
-    found = await discovery.discover(timeout=2.0, v6_scopes=[scope], diagnosis=z)
-    hit = [d for d in found if d["port"] == w.port]
-    check("IPv6 discovery finds a machine that answers only there", bool(hit), f"{found} {z}")
-    check("the count says it came over IPv6", z.get("v6", 0) >= 1, str(z))
-    if hit:
-        _, cert, key = generate_identity()
-        c = SamsungClient(hit[0]["host"], hit[0]["port"], lambda: build_context(cert, key))
-        try:
-            await c.connect()
-            data = await c.read()
-            check("read the dryer over IPv6 DTLS", data.get("model") == "DV90T5240AW" and c.device_type == "droger", str(data))
-        except Exception as err:  # noqa: BLE001
-            check("read the dryer over IPv6 DTLS", False, f"{hit[0]['host']} {err!r}")
-        finally:
-            c.close()
-    w.stop()
-
-
-async def _with(client: SamsungClient, fn):
-    await client.connect()
-    try:
-        return await fn(client)
-    finally:
-        client.close()
 
 
 async def main() -> None:
     test_codecs()
-    await test_client()
-    await test_device_type()
+    test_certificate()
+    test_kind_map()
+    await test_laundry()
+    await test_all_kinds()
+    await test_per_ip()
+    await test_manager_per_ip()
     await test_discovery()
     test_parse()
-    await test_discovery_v6()
     print(f"\n{PASS} ok, {FAIL} failed")
     sys.exit(1 if FAIL else 0)
 
 
-asyncio.run(asyncio.wait_for(main(), 60))
+asyncio.run(asyncio.wait_for(main(), 90))

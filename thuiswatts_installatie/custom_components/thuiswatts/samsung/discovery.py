@@ -1,21 +1,26 @@
-"""Find Samsung washing machines and dryers on the house's own network.
+"""Find Samsung household appliances on the house's own network.
 
-Our own code (P8). OCF's own way: a CoAP multicast GET for /oic/res. Every OCF device
-answers from its own address with its resource list; a secure device lists its coaps
-endpoint (the DTLS port) in each link's "eps". We keep the washers and dryers, with the
-address and the secure port we read from the device itself, so the resident never
-types an IP (P2, P7). Nothing is written; this only asks who is there.
+Our own code (P8). Two ways to find them, both ours (DIR-2206 generalises DIR-2075 from
+only washers and dryers to every Samsung appliance localthings knows: airco, fridge, oven,
+dishwasher and more):
 
-Where we ask (DIR-2075-11, measured at Joost: one IPv4 multicast on the default
-interface got no washer or dryer in 38 hours):
-  - IPv4 224.0.1.187:5683 on the default interface and on every IPv4 address HA uses
-    (HA's own network settings);
-  - IPv6 ff02::158 and ff03::158 on every interface: OCF requires IPv6 and leaves IPv4
-    optional, so a machine may only answer there;
-  - each request twice, a second apart: UDP may drop one.
-What came back is counted (no address ever leaves the house): how many answers per IP
-version, how many OCF devices, which device types. That count is the measurement when
-nothing is found: no answer at all, or answers without a washer or dryer.
+  1. OCF multicast. A CoAP multicast GET for /oic/res. Every OCF device answers from its
+     own address with its resource list and lists its coaps endpoint (the DTLS port) in
+     each link's "eps". IPv4 224.0.1.187:5683 on every address HA uses, and IPv6 ff02::158
+     / ff03::158 on every interface (OCF requires IPv6); each twice. Measured at Joost
+     (DIR-2075-11): 0 answers in 38 hours — some appliances do not answer multicast.
+
+  2. Per IP, the way localthings works (DIR-2206). localthings never scans: the user types
+     the IP. We instead try the IPs HA already knows (its own subnets, bounded), sweeping
+     the localthings UDP port range 49152-49160 (preferred 49154/49155) with a cheap
+     liveness probe first — a closed port replies ICMP-unreachable at once, so only a live
+     or firewalled port costs the short timeout — and hand the live ones to the manager,
+     which reads each over DTLS. This is what finds a machine that stays silent on
+     multicast but answers on its own address.
+
+Nothing is written; this only asks who is there. What came back is counted (no address
+ever leaves the house): how many answered per IP version and via which route, how many OCF
+devices, which device types. That count is the measurement when nothing is found.
 """
 
 from __future__ import annotations
@@ -29,6 +34,7 @@ import struct
 from typing import Any
 
 from . import cbor, coap
+from .client import kind_from_types
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -38,9 +44,14 @@ COAP_PORT = 5683
 DEFAULT_SECURE_PORT = 5684
 GATHER_SECONDS = 4.0
 REPEAT_AFTER = 1.0  # the second send of each request
-MAX_TYPES = 8
+MAX_TYPES = 12
 
-WASHER_DRYER_HINTS = ("washer", "dryer", "oic.d.washer", "oic.d.dryer", "x.com.st.washer", "x.com.st.dryer")
+# localthings' DTLS/CoAP port range (const.py PROBE_PORT_RANGE / PREFERRED_PROBE_PORTS).
+PROBE_PORTS = tuple(range(49152, 49161))
+PREFERRED_PORTS = (49154, 49155)
+LIVENESS_TIMEOUT = 1.0  # a closed port answers ICMP at once; this only bounds a silent one
+SWEEP_CONCURRENCY = 64
+MAX_SWEEP_HOSTS = 512  # never sweep more than this many addresses in one refresh
 
 
 class _Collector(asyncio.DatagramProtocol):
@@ -90,12 +101,8 @@ async def discover(
     groups_v6: tuple[str, ...] = MCAST_GROUPS_V6,
     diagnosis: dict[str, Any] | None = None,
 ) -> list[dict[str, Any]]:
-    """Return [{host, port, hrefs, types, di}] for each washer/dryer that answered.
-
-    v4_addresses: the house's own IPv4 addresses to send from, besides the default.
-    v6_scopes: interface indexes for IPv6 (None: every interface; []: no IPv6).
-    diagnosis: filled with counts of what answered (see summarize), never an address.
-    """
+    """Return [{host, port, kind, types, di}] for each Samsung appliance that answered the
+    multicast. See summarize for the counts written into diagnosis (never an address)."""
     loop = asyncio.get_running_loop()
     payload = _request()
     errors: list[str] = []
@@ -171,7 +178,7 @@ async def discover(
 
 
 def parse(answers: list[tuple[str, bytes, int]]) -> tuple[list[dict[str, Any]], dict[str, dict[str, Any]]]:
-    """Washers/dryers (one per device, IPv4 address preferred) and every OCF device that answered."""
+    """Samsung appliances (one per device, IPv4 address preferred) and every OCF device that answered."""
     found: dict[str, dict[str, Any]] = {}
     seen: dict[str, dict[str, Any]] = {}
     for host, data, version in answers:
@@ -195,8 +202,16 @@ def parse(answers: list[tuple[str, bytes, int]]) -> tuple[list[dict[str, Any]], 
     return list(found.values()), seen
 
 
-def summarize(answers: list[tuple[str, bytes, int]], seen: dict[str, dict[str, Any]], errors: list[str], v4_ifaces: int, v6_ifaces: int) -> dict[str, Any]:
-    """The compact 'zoek' field: what the search heard, without any address."""
+def summarize(
+    answers: list[tuple[str, bytes, int]],
+    seen: dict[str, dict[str, Any]],
+    errors: list[str],
+    v4_ifaces: int,
+    v6_ifaces: int,
+    per_ip: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    """The compact 'zoek' field: what the search heard, without any address.
+    per_ip (DIR-2206): {hosts, live, found} from the per-IP route, merged in."""
     device_types: set[str] = set()
     samsung = 0
     for info in seen.values():
@@ -204,7 +219,7 @@ def summarize(answers: list[tuple[str, bytes, int]], seen: dict[str, dict[str, A
         device_types.update(t for t in types if t.lower().startswith("oic.d."))
         if any("samsung" in t.lower() or t.lower().startswith("x.com.st") for t in types):
             samsung += 1
-    return {
+    out = {
         "v4": sum(1 for a in answers if a[2] == 4),
         "v6": sum(1 for a in answers if a[2] == 6),
         "ocf": len(seen),
@@ -213,6 +228,10 @@ def summarize(answers: list[tuple[str, bytes, int]], seen: dict[str, dict[str, A
         "if": [v4_ifaces, v6_ifaces],
         "f": sorted(set(errors))[:4],
     }
+    if per_ip:
+        # ip: addresses swept, al: ports that looked live, ig: appliances read over DTLS per IP
+        out["ip"] = {"n": int(per_ip.get("hosts", 0)), "al": int(per_ip.get("live", 0)), "ig": int(per_ip.get("found", 0))}
+    return out
 
 
 def _items(payload: Any) -> list[dict[str, Any]]:
@@ -244,24 +263,24 @@ def _types(payload: Any) -> set[str]:
 
 
 def _read_device(host: str, payload: Any) -> dict[str, Any] | None:
-    """A washer/dryer and its secure port from one /oic/res answer, or None."""
+    """A Samsung appliance and its secure port from one /oic/res answer, or None.
+
+    An appliance is anything whose OCF device type maps to a kind (washer, dryer, airco,
+    fridge, oven, dishwasher, ...); a bridge or a pure-infrastructure answer is skipped."""
     hrefs: list[str] = []
     types: list[str] = []
     secure_port: int | None = None
-    is_laundry = False
     for item in _items(payload):
         for link in _links(item):
             rts = _rts(link)
-            text = " ".join(rts).lower()
-            if any(h in text for h in WASHER_DRYER_HINTS):
-                is_laundry = True
             if link.get("href"):
                 hrefs.append(link["href"])
             types += rts
             secure_port = secure_port or _secure_port(link.get("eps"))
-    if not is_laundry:
+    kind = kind_from_types(types)
+    if kind is None:
         return None
-    return {"host": host, "port": secure_port or DEFAULT_SECURE_PORT, "hrefs": hrefs, "types": sorted(set(types))}
+    return {"host": host, "port": secure_port or DEFAULT_SECURE_PORT, "kind": kind, "hrefs": hrefs, "types": sorted(set(types))}
 
 
 def _secure_port(eps: Any) -> int | None:
@@ -277,6 +296,74 @@ def _secure_port(eps: Any) -> int | None:
                 if 0 < p < 65536:
                     return p
     return None
+
+
+# --- the per-IP route (DIR-2206) -------------------------------------------------------
+
+
+class _Liveness(asyncio.DatagramProtocol):
+    """A connected UDP endpoint to one (host, port): an ICMP port-unreachable surfaces as
+    error_received, which marks the port closed. No reply and no error means possibly-live."""
+
+    def __init__(self) -> None:
+        self.closed = False
+        self.replied = False
+
+    def datagram_received(self, data: bytes, addr: Any) -> None:
+        self.replied = True
+
+    def error_received(self, exc: Exception) -> None:
+        self.closed = True
+
+
+async def _port_alive(host: str, port: int, timeout: float) -> bool:
+    """True when the port does not refuse us within `timeout` (localthings' liveness gate)."""
+    loop = asyncio.get_running_loop()
+    try:
+        transport, proto = await loop.create_datagram_endpoint(
+            _Liveness, remote_addr=(host, port)
+        )
+    except OSError:
+        return False
+    try:
+        with suppress(OSError):
+            transport.sendto(_request())
+        await asyncio.sleep(timeout)
+        return not proto.closed  # a reply or simply no ICMP refusal counts as live
+    finally:
+        transport.close()
+
+
+async def sweep(
+    hosts: list[str],
+    *,
+    ports: tuple[int, ...] = PROBE_PORTS,
+    timeout: float = LIVENESS_TIMEOUT,
+    concurrency: int = SWEEP_CONCURRENCY,
+    max_hosts: int = MAX_SWEEP_HOSTS,
+) -> list[tuple[str, int]]:
+    """Cheap UDP liveness over the localthings port range for each host HA knows.
+
+    Returns [(host, port)] that looked live, preferred ports first, at most one per host
+    (the first live port — a device binds one). Bounded by max_hosts and concurrency."""
+    hosts = list(dict.fromkeys(hosts))[:max_hosts]
+    ordered = (*PREFERRED_PORTS, *(p for p in ports if p not in PREFERRED_PORTS))
+    sem = asyncio.Semaphore(concurrency)
+    live: dict[str, int] = {}
+
+    async def one(host: str, port: int) -> None:
+        if host in live:
+            return
+        async with sem:
+            if host in live:
+                return
+            if await _port_alive(host, port, timeout):
+                live.setdefault(host, port)
+
+    # Preferred ports across every host first, so a device on 49154/49155 is found fast.
+    for port in ordered:
+        await asyncio.gather(*(one(h, port) for h in hosts if h not in live))
+    return [(h, p) for h, p in live.items()]
 
 
 def join_multicast(sock: socket.socket, group: str = MCAST_GROUP, iface: str = "0.0.0.0") -> None:
