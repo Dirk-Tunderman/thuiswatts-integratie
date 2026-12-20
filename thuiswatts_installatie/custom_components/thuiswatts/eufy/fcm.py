@@ -19,6 +19,7 @@ import re
 import ssl
 import time
 from typing import Any
+from urllib.parse import urlsplit
 
 from aiohttp import ClientSession, ClientTimeout
 
@@ -233,7 +234,7 @@ class FcmPush:
         if self.test_url:
             async with self.http.get(f"{self.test_url}/_fake/mcs", timeout=TIMEOUT) as r:
                 poort = int((await r.json(content_type=None))["poort"])
-            return await asyncio.open_connection("127.0.0.1", poort)
+            return await asyncio.open_connection(urlsplit(self.test_url).hostname, poort)
         return await asyncio.open_connection(MCS_HOST, MCS_PORT, ssl=ssl.create_default_context(), server_hostname=MCS_HOST)
 
     async def run(self) -> None:

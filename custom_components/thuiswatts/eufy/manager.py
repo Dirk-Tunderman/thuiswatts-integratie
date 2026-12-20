@@ -86,6 +86,7 @@ class EufyManager:
         self._push: FcmPush | None = None
         self._push_taak: asyncio.Task | None = None
         self._recent: dict[tuple[str, str, str], float] = {}
+        self._nu_lijst = False  # a member's "verversen": the next round lists at once (and so sees a session Eufy ended)
 
     # ---- the report ----
     def report(self) -> dict[str, Any] | None:
@@ -153,7 +154,8 @@ class EufyManager:
                 self._wek.clear()
                 if self._enabled and self._staat == "verbonden" and self._cloud is not None:
                     try:
-                        if time.monotonic() - laatste_lijst > LIJST_ELKE or not self._apparaten:
+                        if self._nu_lijst or time.monotonic() - laatste_lijst > LIJST_ELKE or not self._apparaten:
+                            self._nu_lijst = False
                             await self._lijst()
                             laatste_lijst = time.monotonic()
                         await self._zorg_push()
@@ -216,6 +218,7 @@ class EufyManager:
                 if actie == "uitloggen":
                     await self._uitloggen()
                 elif actie == "verversen":
+                    self._nu_lijst = True
                     self._wek.set()
                 else:
                     await self._inlogstap(actie, geheim)
@@ -331,6 +334,7 @@ class EufyManager:
     async def _bericht(self, app_data: dict[str, str]) -> None:
         """One push from Eufy: a ring, motion, a person or a parcel becomes an event; with its picture when it has one."""
         g = gebeurtenis(app_data)
+        _LOGGER.debug("Thuiswatts Eufy push: %s", g["soort"] if g else "no event")
         if g is None or self._cloud is None:
             return
         nu = time.monotonic()
@@ -354,14 +358,18 @@ class EufyManager:
                     data = await self._cloud.foto(g["foto"], g["serial"], g.get("station"))
                     break
                 except EufyFout as err:
+                    _LOGGER.debug("Thuiswatts Eufy photo: %s", err.status)
                     if err.status != 404:
                         break
                 except Exception as err:  # noqa: BLE001 - no photo, the text stays
                     _LOGGER.debug("Thuiswatts Eufy photo: %s", type(err).__name__)
                     break
             if data and len(data) <= FOTO_MAX:
-                with suppress(Exception):
+                try:
                     item["foto"] = await self._upload(gid, data)
+                except Exception as err:  # noqa: BLE001 - no photo, the text stays
+                    _LOGGER.debug("Thuiswatts Eufy photo upload: %s", type(err).__name__)
+            _LOGGER.debug("Thuiswatts Eufy photo: %s bytes, sent %s", len(data or b""), item["foto"])
         self._data["gebeurtenissen"] = self._gebeurtenissen
         await self._store.async_save(self._data)
         self._changed()

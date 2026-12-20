@@ -332,16 +332,28 @@ class EufyCloud:
                 async with self.http.get(naar, allow_redirects=False, timeout=ClientTimeout(total=15)) as r2:
                     if r2.status != 200:
                         raise EufyFout("foto", status=r2.status)
-                    data = await r2.content.read(MEDIA_MAX + 1)
+                    data = await _lees_alles(r2)
             elif resp.status in (401, 403):
                 raise EufyFout("foto geweigerd", status=resp.status, opnieuw=True)
             elif resp.status != 200:
                 raise EufyFout("foto", status=resp.status)
             else:
-                data = await resp.content.read(MEDIA_MAX + 1)
+                data = await _lees_alles(resp)
         if len(data) > MEDIA_MAX:
             return None
         return crypto.picture(data, self.p2p_van(serial, station))
+
+
+async def _lees_alles(resp: Any) -> bytes:
+    """The whole body, at most MEDIA_MAX + 1 bytes. content.read(n) gives only what is buffered so far (a cut photo)."""
+    stukken: list[bytes] = []
+    n = 0
+    async for stuk in resp.content.iter_chunked(64 * 1024):
+        stukken.append(stuk)
+        n += len(stuk)
+        if n > MEDIA_MAX:
+            break
+    return b"".join(stukken)
 
 
 def ident_hash(text: str) -> str:

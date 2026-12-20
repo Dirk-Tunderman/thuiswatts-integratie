@@ -269,10 +269,11 @@ async def main() -> None:
     p.add_argument("--captcha", action="store_true")
     p.add_argument("--code", action="store_true")
     p.add_argument("--v1", action="store_true")
+    p.add_argument("--extern", help="the base URL the house uses for this fake (pictures are given under it)")
     a = p.parse_args()
     nep = Nep(a.captcha, a.code, a.v1)
-    nep.base = f"http://127.0.0.1:{a.poort}"
-    mcs = await asyncio.start_server(nep.mcs, "127.0.0.1", 0)
+    nep.base = (a.extern or f"http://127.0.0.1:{a.poort}").rstrip("/")
+    mcs = await asyncio.start_server(nep.mcs, "127.0.0.1", 0)  # a container reaches it through host.containers.internal
     nep.mcs_poort = mcs.sockets[0].getsockname()[1]
     app = web.Application(client_max_size=1024 * 1024)
     app.router.add_get("/_fake/mcs", lambda r: web.json_response({"poort": nep.mcs_poort}))
