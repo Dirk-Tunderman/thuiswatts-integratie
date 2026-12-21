@@ -26,10 +26,12 @@ from aiohttp import ClientTimeout
 _LOGGER = logging.getLogger(__name__)
 
 PDOK_REVERSE = "https://api.pdok.nl/bzk/locatieserver/search/v3_1/reverse"
-# Home Assistant's own default points (a house that kept one has not set its location). Sources, read 21-12-2026:
-# home-assistant/frontend src/onboarding/onboarding-location.ts (Amsterdam, the map's start when nothing was found) and
-# home-assistant/core homeassistant/config.py DEFAULT_CORE_CONFIG (the YAML example). 0,0 is core's empty Config.
-STANDAARD = ((52.3731339, 4.8903147), (32.87336, -117.22743), (0.0, 0.0))
+# Home Assistant's own default points (a house that kept one never set its location). Read 21-12-2026:
+# home-assistant/frontend src/onboarding/onboarding-location.ts (Amsterdam: the map's start, saved when the installer
+# presses Next without touching it) and home-assistant/core homeassistant/core_config.py (0,0: the empty Config).
+# The Detect button there gives a browser or geo-IP point, at best a city centre: that one passes, and the page shows
+# the address it found with "Klopt niet?" (DIR-2238).
+STANDAARD = ((52.3731339, 4.8903147), (0.0, 0.0))
 # the Netherlands, generously (Rottumeroog to Eijsden, Cadzand to Bad Nieuweschans); a rough box, so a point just over
 # the border (Antwerpen, Aachen) passes it and is caught by MAX_AFSTAND: PDOK's nearest Dutch address is far from it
 NL = (50.70, 53.60, 3.30, 7.25)

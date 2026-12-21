@@ -82,7 +82,7 @@ async def main():
 
     # Home Assistant's defaults and foreign points
     toets("Amsterdam van de onboarding telt niet", adres.waarom_geen(52.3731339, 4.8903147) == "standaard")
-    toets("San Diego van het YAML-voorbeeld telt niet", adres.waarom_geen(32.87336, -117.22743) == "standaard")
+    toets("een punt in de VS ligt buiten", adres.waarom_geen(32.87336, -117.22743) == "buiten")
     toets("0,0 telt niet", adres.waarom_geen(0, 0) == "standaard")
     toets("geen plek telt niet", adres.waarom_geen(None, None) == "standaard")
     toets("Parijs ligt buiten", adres.waarom_geen(48.8566, 2.3522) == "buiten")
