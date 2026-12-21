@@ -37,6 +37,7 @@ from homeassistant.helpers.icon import async_get_icons
 
 from .bediening import COMMAND_BEDIEN, TABLE_DOMAINS, bedien_refusal, confirmation, report_fields
 from .bijwerken import core_state, find_addon, startup_refusal, supervisor_state, update_and_start
+from .herstel import COMMAND_HERSTEL, herstel_van
 from .ontdekt import COMMAND_TOEVOEGEN, Ontdekker
 from .lezen import enable_default_off
 from .machine import OPTIONS, PART_DOMAINS, is_control, machine_devices
@@ -647,6 +648,8 @@ class Connection:
         # failed after its "bezig", told in every report until HA restarts or a new update begins
         self._supervisor: str | None = None
         self._bijwerken: dict[str, Any] | None = None
+        # DIR-2231: the outcome of the last Supervisor restart our server asked for, told in every report until the next
+        self._herstel: dict[str, Any] | None = None
 
     def set_remote_enabled(self, enabled: bool) -> None:
         """Called by the switch."""
@@ -878,6 +881,8 @@ class Connection:
             body["ha"] = {"core": core_state(self.hass), "supervisor": self._supervisor}  # DIR-2190: only states, never an address
         if self._bijwerken is not None:
             body["bijwerken"] = self._bijwerken
+        if self._herstel is not None:
+            body["herstel"] = self._herstel
         # DIR-2132: a server that breathes (it said so in X-Thuiswatts-Adem) sends its head at once and then a space
         # every few seconds: past ADEM_READ_TIMEOUT without a byte the connection is dead. An older server holds the poll
         # in silence, so the head is only bounded while the last answer said it breathes, and a head that does not come
@@ -950,6 +955,9 @@ class Connection:
         if command.get("type") == COMMAND_EUFY:
             await self._execute_eufy(command_id, command.get("actie"), command.get("geheim"), command.get("apparaat"),
                                      command.get("sdp"), command.get("sessie"))
+            return
+        if command.get("type") == COMMAND_HERSTEL:
+            await self._execute_herstel(command_id, command.get("actie"))
             return
         if command.get("type") == COMMAND_TOEVOEGEN:
             await self._execute_toevoegen(command_id, command.get("flow"), command.get("actie"), command.get("code"))
@@ -1076,6 +1084,35 @@ class Connection:
                 self._schedule_push()
 
         self.hass.async_create_background_task(run(), "thuiswatts_bijwerken")
+
+    async def _execute_herstel(self, command_id: str, actie: Any) -> None:
+        """Herstel (DIR-2231): restart the Supervisor's unit over D-Bus, on an admin's tap; never the host.
+
+        Checked here again whatever the server sent (herstel.py). Answered at once with the state before; the outcome
+        (new start and running, or why not, and whether an update can begin again) comes with the next reports.
+        """
+        herstel = herstel_van(self.hass, DOMAIN)
+        reden, bus, naam = await herstel.weigering(self.hass, actie, self.remote_enabled)
+        if reden is not None:
+            _LOGGER.warning("Refused Thuiswatts herstel %s: %s", command_id, reden)
+            await self._report_done(command_id, reden, None, refused=True)
+            return
+        try:
+            voor = await herstel.voor(self.hass, bus, naam)
+        except Exception as err:  # noqa: BLE001 - reported as refused
+            bus.disconnect()
+            _LOGGER.warning("Thuiswatts herstel %s: could not read the unit (%s)", command_id, err)
+            await self._report_done(command_id, "systemd antwoordt niet", None, refused=True)
+            return
+        self._herstel = {"id": command_id, "staat": "bezig", "voor": voor}
+        await self._report_done(command_id, "bezig", None, refused=False, extra={"herstel": {"voor": voor}})
+
+        async def run() -> None:
+            uit = await herstel.voer_uit(self.hass, bus, naam)
+            self._herstel = {"id": command_id, "voor": voor, **uit}
+            self._schedule_push()
+
+        self.hass.async_create_background_task(run(), "thuiswatts_herstel")
 
     async def _execute_toevoegen(self, command_id: str, flow_id: Any, actie: Any, code: Any) -> None:
         """Add a device Home Assistant discovered (DIR-2090), on a member's tap: answered at once, walked in the background.
@@ -1288,9 +1325,10 @@ class Connection:
         refused: bool,
         volume: float | None = None,
         ba: dict[str, Any] | None = None,
+        extra: dict[str, Any] | None = None,
     ) -> None:
         """POST the outcome of one command; a failure here is only logged."""
-        body = {"id": command_id, "staat": staat, "b": brightness, "geweigerd": refused}
+        body = {"id": command_id, "staat": staat, "b": brightness, "geweigerd": refused, **(extra or {})}
         if volume is not None:
             body["volume"] = volume
         if ba is not None:
