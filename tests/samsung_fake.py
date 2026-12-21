@@ -65,11 +65,15 @@ def _self_signed(cn: str) -> tuple[bytes, bytes]:
     )
 
 
+DTLS1_2 = 0xFEFD  # DTLS1_2_VERSION; pyOpenSSL has no name for it
+
+
 class FakeWasher:
     """A Samsung appliance on 127.0.0.1:<port>, DTLS + CoAP/OCF, real resource names."""
 
-    def __init__(self, kind: str = "wasmachine", *, model: str = "WW90T554AAE", name: str = "Wasmachine", remote: bool = True, power: bool = True) -> None:
+    def __init__(self, kind: str = "wasmachine", *, model: str = "WW90T554AAE", name: str = "Wasmachine", remote: bool = True, power: bool = True, ciphers: str | None = None) -> None:
         self.kind = kind
+        self.ciphers = ciphers  # DIR-2207: a device that offers other ciphers than the real appliances (None = OpenSSL's)
         self.model = model
         self.name = name
         self.uuid = "11111111-2222-3333-4444-555555555555"
@@ -91,6 +95,9 @@ class FakeWasher:
     def _context(self) -> SSL.Context:
         ctx = SSL.Context(SSL.DTLS_METHOD)
         ctx.set_verify(SSL.VERIFY_PEER, lambda *_: True)
+        ctx.set_max_proto_version(DTLS1_2)  # the real appliances speak DTLS 1.2 only; else a 1.3 OpenSSL ignores cipher lists
+        if self.ciphers:
+            ctx.set_cipher_list(self.ciphers.encode())
         ctx.use_certificate(crypto.load_certificate(crypto.FILETYPE_PEM, self._cert))
         ctx.use_privatekey(crypto.load_privatekey(crypto.FILETYPE_PEM, self._key))
         return ctx

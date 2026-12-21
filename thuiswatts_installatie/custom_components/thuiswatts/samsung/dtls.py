@@ -13,6 +13,7 @@ from collections.abc import Callable
 from contextlib import suppress
 import logging
 import random
+import re
 from typing import Any
 
 from OpenSSL import SSL
@@ -85,6 +86,28 @@ def client_hello(context: SSL.Context) -> list[bytes]:
             break
         data += chunk
     return pack(split_records(data))
+
+
+_NOT_SAFE = re.compile(r"[^\w .:-]")
+
+
+def openssl_text(detail: str) -> str | None:
+    """OpenSSL's own words for a failed handshake, short and with nothing else (DIR-2207).
+
+    'sslv3 alert handshake failure' means the device sent the alert (it refused us);
+    words without 'alert', such as 'wrong version number', are OpenSSL's on our side.
+    The detail is str(SSL.Error): [('SSL routines', '', '<reason>')]; we keep the last reason.
+    """
+    parts = re.findall(r"'([^']*)'\)", detail or "")
+    if not parts:
+        return None  # not an OpenSSL error (a timeout, a CoAP refusal): nothing of OpenSSL to say
+    text = _NOT_SAFE.sub("", parts[-1]).strip()[:60]
+    return text or None
+
+
+def device_alert(detail: str) -> bool:
+    """True when the device itself sent the alert (OpenSSL says 'alert' for a received one)."""
+    return "alert" in (openssl_text(detail) or "")
 
 
 def alert_reason(err: Exception) -> str:

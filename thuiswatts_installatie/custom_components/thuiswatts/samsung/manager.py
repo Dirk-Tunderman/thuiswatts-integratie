@@ -21,7 +21,9 @@ import asyncio
 from contextlib import suppress
 import ipaddress
 import logging
+import re
 import time
+from collections.abc import Callable
 from typing import Any
 
 from homeassistant.core import HomeAssistant
@@ -37,6 +39,44 @@ CONNECT_TIMEOUT = 20  # a whole read of one appliance
 MAX_MACHINES = 32  # appliances in one report (each one read; this only bounds the report)
 READ_CONCURRENCY = 8  # appliances read at the same time in one round
 MAX_SUBNET_HOSTS = 256  # a /24's worth per adapter; a wider subnet is clipped to this
+ARP_TABLE = "/proc/net/arp"  # HA OS runs core on the host network, so this is the house's table
+_NOT_SAFE = re.compile(r"[^\w .:/+()-]")
+
+
+def arp_macs(path: str = ARP_TABLE) -> dict[str, str]:
+    """IPv4 address -> MAC from the kernel's ARP table; empty when there is none to read."""
+    out: dict[str, str] = {}
+    try:
+        with open(path, encoding="ascii", errors="ignore") as table:
+            next(table, None)  # the header line
+            for line in table:
+                parts = line.split()
+                if len(parts) >= 4 and re.fullmatch(r"[0-9a-fA-F]{2}(:[0-9a-fA-F]{2}){5}", parts[3]) and parts[3] != "00:00:00:00:00:00":
+                    out[parts[0]] = parts[3].lower()
+    except OSError:
+        pass
+    return out
+
+
+def maker_of(mac: str | None, lookup: Callable[[str], str | None] | None) -> str | None:
+    """The maker's name for a MAC (DIR-2207), never the MAC itself.
+
+    A locally administered MAC (a phone's or a tv's private address) names no maker:
+    'willekeurig'. Without the OUI table (outside HA) only that much is known.
+    """
+    if not mac:
+        return None
+    try:
+        first = int(mac[:2], 16)
+    except ValueError:
+        return None
+    if first & 0x02:
+        return "willekeurig"
+    name = None
+    if lookup is not None:
+        with suppress(Exception):
+            name = lookup(mac)
+    return (_NOT_SAFE.sub("", name).strip()[:40] or None) if name else None
 
 
 class SamsungManager:
@@ -50,6 +90,7 @@ class SamsungManager:
         self._addr: dict[str, tuple[str, int]] = {}  # appliance id -> (host, port)
         self._lock = asyncio.Lock()
         self._enabled = True
+        self._vendor: Callable[[str], str | None] | None = None  # HA's own OUI table, once loaded
         self.extra_ips: list[str] = []  # addresses to probe besides the subnets (tests, future)
         self.probe_ports: tuple[int, ...] = discovery.PROBE_PORTS
 
@@ -109,6 +150,13 @@ class SamsungManager:
 
             addrs = list(by_addr)
             entries = await asyncio.gather(*(read(a) for a in addrs))
+            # Which device answered (DIR-2207): the port and the maker's name from the MAC,
+            # never an address; after the reads, so the ARP table has every one of them.
+            macs = await asyncio.get_running_loop().run_in_executor(None, arp_macs)
+            lookup = await self._vendor_lookup()
+            for (host, port), entry in zip(addrs, entries):
+                entry["p"] = port
+                entry["fb"] = maker_of(macs.get(host), lookup)
             machines: list[dict[str, Any]] = []
             self._addr = {}
             seen_di: set[str] = set()
@@ -185,16 +233,47 @@ class SamsungManager:
                             break
         return out
 
+    async def _vendor_lookup(self) -> Callable[[str], str | None] | None:
+        """HA's own OUI table (aiooui ships with HA; nothing installed, P8), or None outside HA."""
+        if self._vendor is None:
+            try:
+                import aiooui  # noqa: PLC0415 - only inside HA
+
+                await aiooui.async_load()
+                self._vendor = aiooui.get_vendor
+            except Exception as err:  # noqa: BLE001 - no maker names rather than no report
+                _LOGGER.debug("Samsung: no OUI table (%s)", type(err).__name__)
+                return None
+        return self._vendor
+
     async def _read_one(self, host: str, port: int) -> dict[str, Any]:
-        """Read one appliance; a refusal or no answer becomes a status, never an exception."""
-        client = SamsungClient(host, port, self._identity.context)
+        """Read one appliance; a refusal or no answer becomes a status, never an exception.
+
+        A device that sends a handshake-failure alert to our pinned cipher is tried once more
+        with OpenSSL's default list and the same certificate (DIR-2207): 'pr' says what that
+        showed. cipher = it took another cipher (read now); weigert_ook = it refused again,
+        so it is our certificate or the device wants something we do not offer (PSK).
+        """
+        entry = await self._try_read(host, port, pin_cipher=True)
+        if entry.pop("_alert", False) and entry.get("r") == "handshake_failure":
+            retry = await self._try_read(host, port, pin_cipher=False)
+            retry.pop("_alert", None)
+            if retry.get("di"):
+                entry = {**retry, "pr": "cipher"}
+            else:
+                entry["pr"] = "weigert_ook" if retry.get("r") == "handshake_failure" else str(retry.get("r") or "onbekend")[:20]
+        return entry
+
+    async def _try_read(self, host: str, port: int, *, pin_cipher: bool) -> dict[str, Any]:
+        client = SamsungClient(host, port, lambda: self._identity.context(pin_cipher=pin_cipher))
         try:
             async with asyncio.timeout(CONNECT_TIMEOUT):
                 await client.connect()
                 data = await client.read()
             return _wire(data, client.device_type)
         except SamsungError as err:
-            return {"s": _status_for(err.reason), "r": err.reason[:40], "k": client.device_type}
+            return {"s": _status_for(err.reason), "r": err.reason[:40], "k": client.device_type,
+                    "ol": dtls.openssl_text(err.detail), "_alert": dtls.device_alert(err.detail)}
         except (TimeoutError, OSError) as err:
             return {"s": "onbereikbaar", "r": type(err).__name__, "k": client.device_type}
         finally:

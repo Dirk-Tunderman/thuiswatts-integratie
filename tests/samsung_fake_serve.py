@@ -2,7 +2,7 @@
 
 Not production code. Runs inside a throwaway container next to a throwaway Home Assistant (DIR-2207): the washer
 binds 0.0.0.0 on a localthings port and stays silent on multicast, the way Joost's machines behaved (21-12: 0 OCF
-answers). Run with this repository at /repo:  python3 /repo/tests/samsung_fake_serve.py [port]
+answers). Run with this repository at /repo:  python3 /repo/tests/samsung_fake_serve.py [port] [kind] [ciphers]
 """
 
 from __future__ import annotations
@@ -24,7 +24,11 @@ from samsung_fake import FakeWasher  # noqa: E402
 
 async def main() -> None:
     port = int(sys.argv[1]) if len(sys.argv) > 1 else 49154
-    w = FakeWasher(kind="wasmachine", model="WW90T554AAE", name="Wasmachine", power=True)
+    kind = sys.argv[2] if len(sys.argv) > 2 else "wasmachine"
+    ciphers = sys.argv[3] if len(sys.argv) > 3 else None  # DIR-2207: a device with other ciphers than the appliances
+    model, name = {"droger": ("DV90T", "Droger")}.get(kind, ("WW90T554AAE", "Wasmachine"))
+    w = FakeWasher(kind=kind, model=model, name=name, power=True, ciphers=ciphers)
+    w.uuid = f"11111111-2222-3333-4444-{port:012d}"  # one device id per fake, else the reader keeps one of them
     await w.start(host="0.0.0.0", port=port)
     print(f"fake washer on 0.0.0.0:{w.port}", flush=True)
     await asyncio.Event().wait()

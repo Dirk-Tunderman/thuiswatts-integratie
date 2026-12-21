@@ -139,8 +139,12 @@ def fetch_cloud_uuid(timeout: float = 15.0) -> str | None:
     return None
 
 
-def build_context(cert_pem: bytes, key_pem: bytes) -> SSL.Context:
+def build_context(cert_pem: bytes, key_pem: bytes, *, pin_cipher: bool = True) -> SSL.Context:
     """A DTLS 1.2 client context with our certificate, offering only the appliance's cipher.
+
+    pin_cipher=False offers OpenSSL's default list instead, with the same certificate: the
+    one retry after a device refused the handshake (DIR-2207), to tell a cipher refusal
+    from a certificate refusal.
 
     OCF appliances request a client certificate in the handshake; we present ours. We do
     not verify theirs (no accepted signer exists for these units), so VERIFY_NONE — the
@@ -148,8 +152,9 @@ def build_context(cert_pem: bytes, key_pem: bytes) -> SSL.Context:
     """
     context = SSL.Context(SSL.DTLS_METHOD)  # DTLS 1.2 is what this negotiates
     context.set_verify(SSL.VERIFY_NONE, lambda *_: True)
-    with _suppress_openssl():
-        context.set_cipher_list(CIPHER)
+    if pin_cipher:
+        with _suppress_openssl():
+            context.set_cipher_list(CIPHER)
     context.use_certificate(crypto.load_certificate(crypto.FILETYPE_PEM, cert_pem))
     context.use_privatekey(crypto.load_privatekey(crypto.FILETYPE_PEM, key_pem))
     context.check_privatekey()
@@ -168,6 +173,21 @@ class _suppress_openssl:
             _LOGGER.debug("Samsung: could not pin cipher list, using the default")
             return True
         return False
+
+
+def has_acl_uuid(cert_pem: str | bytes | None) -> bool:
+    """True when a stored certificate carries the ACL token 'uuid:' in its subject.
+
+    Read from the parsed subject (DIR-2207): the PEM text is base64, so 'uuid:' never shows
+    in it, and a check on the text made a new key at every start of HA.
+    """
+    if not cert_pem:
+        return False
+    try:
+        cert = crypto.load_certificate(crypto.FILETYPE_PEM, cert_pem.encode() if isinstance(cert_pem, str) else cert_pem)
+    except (crypto.Error, ValueError):
+        return False
+    return any(b"uuid:" in value for _, value in cert.get_subject().get_components())
 
 
 class Identity:
@@ -190,7 +210,7 @@ class Identity:
         """Load the stored identity, making and storing one keyed to the cloud UUID the
         first time, or when the stored one predates the ACL-UUID fix."""
         data = await self._store.async_load()
-        if data and all(k in data for k in ("uuid", "cert", "key")) and "uuid:" in (data.get("cert") or ""):
+        if data and all(k in data for k in ("uuid", "cert", "key")) and has_acl_uuid(data.get("cert")):
             self.uuid = data["uuid"]
             self._cert_pem = data["cert"].encode()
             self._key_pem = data["key"].encode()
@@ -201,8 +221,8 @@ class Identity:
         )
         self._cert_pem, self._key_pem = cert_pem, key_pem
 
-    def context(self) -> SSL.Context:
+    def context(self, *, pin_cipher: bool = True) -> SSL.Context:
         """A fresh DTLS context from the loaded identity (one SSL.Connection reuses it)."""
         if self._cert_pem is None or self._key_pem is None:
             raise RuntimeError("Samsung identity not loaded")
-        return build_context(self._cert_pem, self._key_pem)
+        return build_context(self._cert_pem, self._key_pem, pin_cipher=pin_cipher)
