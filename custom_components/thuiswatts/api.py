@@ -36,7 +36,7 @@ from homeassistant.helpers.event import async_call_later
 from homeassistant.helpers.icon import async_get_icons
 
 from .bediening import COMMAND_BEDIEN, TABLE_DOMAINS, bedien_refusal, confirmation, report_fields
-from .bijwerken import find_addon, update_and_start
+from .bijwerken import core_state, find_addon, startup_refusal, supervisor_state, update_and_start
 from .ontdekt import COMMAND_TOEVOEGEN, Ontdekker
 from .lezen import enable_default_off
 from .machine import OPTIONS, PART_DOMAINS, is_control, machine_devices
@@ -85,6 +85,7 @@ from .const import (
     ADEM_READ_TIMEOUT,
     ADEM_BEWEZEN,
     STILTE_MELD,
+    SUPERVISOR_KIJK,
     SERVICE_TIMEOUT,
     SERVICE_UPDATE,
     STATE_WAIT,
@@ -639,6 +640,10 @@ class Connection:
         # loop ran meanwhile (a frozen HA and a dead network look the same from our server; this tells them apart).
         self._goed()
         self._adem = False  # the server said it breathes during the poll (X-Thuiswatts-Adem)
+        # DIR-2190: the Supervisor's own state for the report (`ha`), looked up beside the poll; and an update that
+        # failed after its "bezig", told in every report until HA restarts or a new update begins
+        self._supervisor: str | None = None
+        self._bijwerken: dict[str, Any] | None = None
 
     def set_remote_enabled(self, enabled: bool) -> None:
         """Called by the switch."""
@@ -665,6 +670,7 @@ class Connection:
             self.hass, self.samsung.async_run(), f"{DOMAIN} samsung {self.entry.entry_id}"
         )
         self.entry.async_create_background_task(self.hass, self._hartslag(), f"{DOMAIN} hartslag {self.entry.entry_id}")
+        self.entry.async_create_background_task(self.hass, self._supervisor_kijk(), f"{DOMAIN} supervisor {self.entry.entry_id}")
         self.entry.async_create_background_task(self.hass, self.eufy.async_run(), f"{DOMAIN} eufy {self.entry.entry_id}")
 
         while True:
@@ -811,6 +817,19 @@ class Connection:
             await asyncio.sleep(1)
             self._hing = max(self._hing, time.monotonic() - begin - 1)
 
+    async def _supervisor_kijk(self) -> None:
+        """The Supervisor's state every SUPERVISOR_KIJK s (DIR-2190); a change is reported at once.
+
+        Our server sends `bijwerken` only while HA and its Supervisor both say running: on 21-12 Joost's update came
+        while the Supervisor was still starting and its backup was refused.
+        """
+        while True:
+            nu = await supervisor_state(self.hass)
+            if nu != self._supervisor:
+                self._supervisor = nu
+                self._schedule_push()
+            await asyncio.sleep(SUPERVISOR_KIJK)
+
     def _stilte(self) -> dict[str, Any] | None:
         """The silence to tell the server about (DIR-2132): only kinds and counts, never an address or a token."""
         stil = time.monotonic() - self._laatst_goed
@@ -852,6 +871,10 @@ class Connection:
             body["adem"] = True  # DIR-2132: ask the server to breathe while it holds this poll
         if (stilte := self._stilte()) is not None:
             body["stilte"] = stilte
+        if self._supervisor is not None:
+            body["ha"] = {"core": core_state(self.hass), "supervisor": self._supervisor}  # DIR-2190: only states, never an address
+        if self._bijwerken is not None:
+            body["bijwerken"] = self._bijwerken
         # DIR-2132: a server that breathes (it said so in X-Thuiswatts-Adem) sends its head at once and then a space
         # every few seconds: past ADEM_READ_TIMEOUT without a byte the connection is dead. An older server holds the poll
         # in silence, so the head is only bounded while the last answer said it breathes, and a head that does not come
@@ -1020,6 +1043,12 @@ class Connection:
         next report carries the new version.
         """
         slug = None
+        self._bijwerken = None
+        # DIR-2190: while HA or its Supervisor still starts nothing begins (a backup would be refused); the server tries later
+        if self.remote_enabled and await startup_refusal(self.hass):
+            _LOGGER.info("Thuiswatts update not begun: Home Assistant or its Supervisor is still starting")
+            await self._report_done(command_id, "opstarten", None, refused=True)
+            return
         if self.remote_enabled:
             try:
                 slug = await find_addon(self.hass)
@@ -1033,9 +1062,14 @@ class Connection:
 
         async def run() -> None:
             try:
-                await update_and_start(self.hass, slug, self.version)
+                fout = await update_and_start(self.hass, slug, self.version)
             except Exception as err:  # noqa: BLE001 - never kill the loop; HA logs it
                 _LOGGER.warning("Thuiswatts update failed: %s", err)
+                fout = str(err) or type(err).__name__
+            if fout:
+                # DIR-2190: told at once in the next report (HA's own text, cut short); our server says why in plain words
+                self._bijwerken = {"id": command_id, "staat": "mislukt", "fout": fout[:300]}
+                self._schedule_push()
 
         self.hass.async_create_background_task(run(), "thuiswatts_bijwerken")
 

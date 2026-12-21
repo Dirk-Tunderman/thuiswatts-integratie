@@ -27,6 +27,7 @@ CONNECT_TIMEOUT = 10  # seconds to reach the server
 ADEM_READ_TIMEOUT = 15
 ADEM_BEWEZEN = 3  # seconds between head and end of an answer that prove the server's spaces reach us one by one
 STILTE_MELD = 60  # seconds without a good report after which the next report says how long, how often and why
+SUPERVISOR_KIJK = 30  # seconds between two looks at the Supervisor's own state for the report (DIR-2190; a choice)
 IDLE_CHECK = 5  # seconds between checks while the off-switch is off
 PUSH_DELAY = 1.0  # seconds after a change before the report goes out (several changes, one report)
 # DIR-2127: a device switched by our own command is reported sooner (the app shows the tap and waits for this report)
