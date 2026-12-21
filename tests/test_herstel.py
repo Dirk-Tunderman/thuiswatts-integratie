@@ -261,6 +261,10 @@ def test_api_kent_de_opdracht():
     i = api.index("COMMAND_HERSTEL:")
     assert i < api.index("if service == SERVICE_UPDATE and entity_id is None"), "herstel komt vóór de andere toetsen"
     assert 'body["herstel"] = self._herstel' in api
+    # na de herstart gaat de verse stand van de Supervisor in hetzelfde rapport mee, niet pas na SUPERVISOR_KIJK s
+    run = api[api.index("uit = await herstel.voer_uit("):]
+    run = run[: run.index("self._schedule_push()")]
+    assert "self._supervisor = await supervisor_state(self.hass)" in run
 
 
 if __name__ == "__main__":
