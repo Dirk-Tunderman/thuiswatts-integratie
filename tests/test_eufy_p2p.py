@@ -100,6 +100,8 @@ async def main() -> None:
     h265 = test_video("h265")
     check("test video: H.264 units, first a keyframe", len(h264) >= 10 and p2p.codec_van(h264[0]) == "h264" and p2p.heeft_idr(h264[0], "h264"))
     check("test video: H.265 recognised as h265", p2p.codec_van(h265[0]) == "h265")
+    check("an H.264 P-slice (0x41) is never taken for H.265", all(p2p.codec_van(u) in (None, "h264") for u in h264) and p2p.codec_van(b"\0\0\0\x01\x41\x9a\x00") is None)
+    check("an H.265 slice says nothing; its keyframe says h265", all(p2p.codec_van(u) in (None, "h265") for u in h265))
     sam = p2p.Samensteller()
     groot = b"\0\0\0\x01" + bytes([0x65]) + os.urandom(150_000)
     kop = lambda n, key: struct.pack("<IB", n, key) + b"\0" + struct.pack("<H", 5) + b"\0\0" + struct.pack("<hhI", 640, 360, 1000) + b"\0" * 4  # noqa: E731

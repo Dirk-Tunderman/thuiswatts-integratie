@@ -14,6 +14,7 @@ from __future__ import annotations
 import asyncio
 from collections.abc import Awaitable, Callable
 from contextlib import suppress
+from dataclasses import replace
 import logging
 import re
 import secrets
@@ -216,6 +217,8 @@ class Kijken:
                     if not b.keyframe:
                         continue
                     keyframes += 1
+                    if not b.codec and proef.get("codec"):
+                        b = replace(b, codec=proef["codec"])
                     data = await jpeg(self.ffmpeg, b)
                     if data:
                         break
