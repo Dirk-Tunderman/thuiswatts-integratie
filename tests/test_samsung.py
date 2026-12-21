@@ -21,6 +21,7 @@ from thuiswatts.samsung.certificate import (  # noqa: E402
     SAMSUNG_CLIENT_UUID,
     build_context,
     generate_identity,
+    has_acl_uuid,
 )
 from thuiswatts.samsung.client import SamsungClient, SamsungError, kind_from_types  # noqa: E402
 from samsung_fake import FakeWasher  # noqa: E402
@@ -207,12 +208,13 @@ async def test_manager_per_ip() -> None:
     mgr._addr = {}
     mgr._lock = asyncio.Lock()
     mgr._enabled = True
+    mgr._vendor = None
     mgr.extra_ips = ["127.0.0.1"]
     mgr.probe_ports = (port,)
 
     class _Id:
-        def context(self):
-            return build_context(cert, key)
+        def context(self, pin_cipher=True):
+            return build_context(cert, key, pin_cipher=pin_cipher)
 
     mgr._identity = _Id()
 
@@ -268,12 +270,13 @@ def _manager(cert: bytes, key: bytes, candidates: list[tuple[str, int]]):
     mgr._addr = {}
     mgr._lock = asyncio.Lock()
     mgr._enabled = True
+    mgr._vendor = None
     mgr.extra_ips = []
     mgr._last_host_count = len(candidates)
 
     class _Id:
-        def context(self):
-            return build_context(cert, key)
+        def context(self, pin_cipher=True):
+            return build_context(cert, key, pin_cipher=pin_cipher)
 
     async def _no_adapters():
         return None
@@ -377,6 +380,128 @@ def test_parse() -> None:
     check("no address in the count", not any(a in str(z) for a in ("192.168", "fe80")), str(z))
 
 
+def test_openssl_reason() -> None:
+    print("DIR-2207: OpenSSL's own words, and who sent the alert")
+    from thuiswatts.samsung import dtls
+
+    peer = "[('SSL routines', '', 'sslv3 alert handshake failure')]"
+    ours = "[('SSL routines', '', 'wrong version number')]"
+    check("the device's alert in words", dtls.openssl_text(peer) == "sslv3 alert handshake failure", str(dtls.openssl_text(peer)))
+    check("a received alert is the device's", dtls.device_alert(peer) is True)
+    check("our own OpenSSL error is not the device's", dtls.device_alert(ours) is False and dtls.openssl_text(ours) == "wrong version number")
+    check("a timeout has no OpenSSL words", dtls.openssl_text("timeout") is None and dtls.device_alert("") is False)
+    check("nothing but safe characters", dtls.openssl_text("[('x', '', 'a<b>c d')]") == "abc d", str(dtls.openssl_text("[('x', '', 'a<b>c d')]")))
+
+
+async def test_identity_stays() -> None:
+    print("DIR-2207: the stored identity is kept over a restart of HA (was: a new key every start)")
+    import types as _types
+
+    _, cert, key = generate_identity()
+    check("the ACL uuid is read from the subject, not the base64 text", has_acl_uuid(cert.decode()) and "uuid:" not in cert.decode())
+    from cryptography import x509 as _x509
+    from cryptography.hazmat.primitives import hashes as _h, serialization as _s
+    from cryptography.hazmat.primitives.asymmetric import ec as _ec
+    from cryptography.x509.oid import NameOID as _N
+    import datetime as _dt
+
+    k = _ec.generate_private_key(_ec.SECP256R1())
+    name = _x509.Name([_x509.NameAttribute(_N.COMMON_NAME, "0f0e0d0c-random")])
+    now = _dt.datetime.now(_dt.timezone.utc)
+    old = (_x509.CertificateBuilder().subject_name(name).issuer_name(name).public_key(k.public_key())
+           .serial_number(1).not_valid_before(now).not_valid_after(now + _dt.timedelta(days=1)).sign(k, _h.SHA256()))
+    check("an identity from before DIR-2206 (random CN) is not kept", not has_acl_uuid(old.public_bytes(_s.Encoding.PEM)))
+    check("no certificate, or garbage, is not kept", not has_acl_uuid(None) and not has_acl_uuid("not a pem"))
+
+    stored: dict = {}
+
+    class _Store:
+        def __init__(self, *_a, **_k):
+            pass
+
+        async def async_load(self):
+            return dict(stored) if stored else None
+
+        async def async_save(self, data):
+            stored.clear()
+            stored.update(data)
+
+    mod = _types.ModuleType("homeassistant.helpers.storage")
+    mod.Store = _Store
+    saved = {n: sys.modules.get(n) for n in ("homeassistant", "homeassistant.helpers", "homeassistant.helpers.storage")}
+    sys.modules.setdefault("homeassistant", _types.ModuleType("homeassistant"))
+    sys.modules.setdefault("homeassistant.helpers", _types.ModuleType("homeassistant.helpers"))
+    sys.modules["homeassistant.helpers.storage"] = mod
+    try:
+        from thuiswatts.samsung.certificate import Identity
+
+        a = Identity(None)
+        await a.async_load()
+        b = Identity(None)  # a restart of HA: a new Identity on the same storage
+        await b.async_load()
+        check("the same key after a restart", a._key_pem == b._key_pem and a._cert_pem == b._cert_pem)
+        check("the same ACL uuid after a restart", a.uuid == b.uuid == SAMSUNG_CLIENT_UUID, f"{a.uuid} {b.uuid}")
+    finally:
+        for n, m in saved.items():
+            if m is None:
+                sys.modules.pop(n, None)
+            else:
+                sys.modules[n] = m
+
+
+def test_maker() -> None:
+    print("DIR-2207: the maker's name from the MAC, never the MAC itself")
+    import tempfile
+    from thuiswatts.samsung.manager import arp_macs, maker_of
+
+    table = "IP address       HW type     Flags       HW address            Mask     Device\n"
+    table += "192.168.1.20     0x1         0x2         8c:79:f5:01:02:03     *        eth0\n"
+    table += "192.168.1.21     0x1         0x0         00:00:00:00:00:00     *        eth0\n"
+    with tempfile.NamedTemporaryFile("w", delete=False) as f:
+        f.write(table)
+    macs = arp_macs(f.name)
+    check("the ARP table read, an incomplete entry left out", macs == {"192.168.1.20": "8c:79:f5:01:02:03"}, str(macs))
+    check("no ARP table: nothing", arp_macs("/does/not/exist") == {})
+    names = {"8c:79:f5:01:02:03": "Samsung Electronics Co.,Ltd"}
+    made = maker_of("8c:79:f5:01:02:03", names.get)
+    check("the maker, in safe characters", made == "Samsung Electronics Co.Ltd", str(made))
+    check("no MAC in what we report", "8c:79" not in str(made))
+    check("a private (random) MAC names no maker", maker_of("da:a1:19:00:00:01", names.get) == "willekeurig")
+    check("without the OUI table only that much", maker_of("8c:79:f5:01:02:03", None) is None)
+
+
+async def test_cipher_retry() -> None:
+    print("DIR-2207: a device that refuses our pinned cipher is tried once with the default list")
+    w = FakeWasher(kind="droger", model="DV90T", name="Droger", power=True, ciphers="ECDHE-ECDSA-AES256-GCM-SHA384")
+    port = await w.start()
+    _, cert, key = generate_identity()
+    mgr = _manager(cert, key, [("127.0.0.1", port)])
+    try:
+        await mgr.async_refresh()
+        m = mgr.report()["machines"]
+        check("read after the retry: a cipher matter", len(m) == 1 and m[0].get("di") and m[0].get("pr") == "cipher" and m[0].get("k") == "droger", str(m))
+        check("the port goes along, never an address", m and m[0].get("p") == port and "127.0.0.1" not in str(m), str(m))
+    finally:
+        w.stop()
+
+
+async def test_refuses_twice() -> None:
+    print("DIR-2207: a device that refuses both tries says so, with OpenSSL's words")
+    w = FakeWasher(kind="wasmachine", power=True, ciphers="PSK-AES128-CCM8")
+    port = await w.start()
+    _, cert, key = generate_identity()
+    mgr = _manager(cert, key, [("127.0.0.1", port)])
+    try:
+        await mgr.async_refresh()
+        m = mgr.report()["machines"]
+        e = m[0] if m else {}
+        check("refused, and refused again", e.get("s") == "weigert" and e.get("r") == "handshake_failure" and e.get("pr") == "weigert_ook", str(m))
+        check("OpenSSL's words: the device sent the alert", "alert handshake failure" in str(e.get("ol")), str(e.get("ol")))
+        check("port and maker field present, no address", e.get("p") == port and "fb" in e and "127.0.0.1" not in str(m), str(e))
+    finally:
+        w.stop()
+
+
 async def main() -> None:
     test_codecs()
     test_certificate()
@@ -388,6 +513,11 @@ async def main() -> None:
     await test_sweep_silent()
     await test_manager_reads_every_candidate()
     await test_manager_many_machines()
+    test_openssl_reason()
+    await test_identity_stays()
+    test_maker()
+    await test_cipher_retry()
+    await test_refuses_twice()
     await test_discovery()
     test_parse()
     print(f"\n{PASS} ok, {FAIL} failed")
