@@ -160,10 +160,10 @@ class FakeStation:
             self.data_t.close()
 
     def opnieuw(self) -> None:
-        """Ready for the next session (a stand-in that serves several taps)."""
+        """Ready for the next session (a stand-in that serves several taps); what it received stays counted."""
         self.start_json = self.start_cmd = self.peer = None
-        self.stops = self.keepalives = self.vseq = self.cseq = 0
-        self.commands = []
+        self.vseq = self.cseq = 0
+        self.starts = getattr(self, "starts", 0)
         self.ended = False
 
     def frame(self, cmd: int, payload: bytes, *, sign: int = 0, version: int = 1, kanaal: int = 0) -> bytes:
@@ -209,6 +209,7 @@ class FakeStation:
                 else:
                     plat = inhoud
                 if self.start_json is None:
+                    self.starts = getattr(self, "starts", 0) + 1
                     self.start_json = json.loads(plat)
                     self.start_cmd = cmd
                     asyncio.get_running_loop().create_task(self.stream())

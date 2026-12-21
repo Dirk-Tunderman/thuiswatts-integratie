@@ -315,7 +315,7 @@ async def main() -> None:
     app = web.Application(client_max_size=1024 * 1024)
     app.router.add_get("/_fake/mcs", lambda r: web.json_response({"poort": nep.mcs_poort}))
     app.router.add_get("/_fake/stand", lambda r: web.json_response({**nep.stand, "mcs_open": len(nep.schrijvers),
-                                                                    **({"p2p": {"start": nep.station.start_json is not None, "keepalives": nep.station.keepalives,
+                                                                    **({"p2p": {"start": getattr(nep.station, "starts", 0), "keepalives": nep.station.keepalives,
                                                                                 "stops": nep.station.stops, "commands": sorted(set(nep.station.commands)), "vseq": nep.station.vseq}}
                                                                        if nep.station else {})}))
     app.router.add_post("/_fake/bel", nep.bel)
