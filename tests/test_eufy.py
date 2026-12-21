@@ -97,7 +97,7 @@ def test_crypto() -> None:
     jpg = b"\xff\xd8\xff\xe0" + os.urandom(600) + b"\xff\xd9"
     check("plain JPEG passes", crypto.picture(jpg, None) == jpg)
     check("not a JPEG is refused", crypto.picture(b"<html>", None) is None)
-    check("v2 wrapper gives no picture (open gap)", crypto.picture(b"v2_eufysecurity:" + jpg, "X") is None)
+    check("v2 wrapper around a non-camera JPEG gives no picture", crypto.picture(b"v2_eufysecurity:" + jpg, "X") is None)
     # v1: wrap with our own key derivation (as the fake does) and unwrap
     from cryptography.hazmat.primitives.ciphers import Cipher, algorithms, modes  # noqa: PLC0415
 

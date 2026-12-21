@@ -193,11 +193,23 @@ def decode_v1(data: bytes, p2p_did: str) -> bytes | None:
 
 
 def picture(data: bytes, p2p_did: str | None) -> bytes | None:
-    """A real JPEG out of what the media host gave, or None (a v2 wrapper stays text only for now)."""
+    """A real JPEG out of what the media host gave, or None."""
+    return picture_met_reden(data, p2p_did)[0]
+
+
+def picture_met_reden(data: bytes, p2p_did: str | None) -> tuple[bytes | None, str]:
+    """(JPEG, how it came: jpeg, v1, v2) or (None, why not), for the house's logbook (DIR-2223). Never a key."""
     if data[:3] == b"v2_":
-        return None
+        from .v2foto import open_v2  # noqa: PLC0415
+
+        jpg, reden = open_v2(data)
+        return (jpg, "v2") if jpg else (None, f"v2-{reden}")
+    vorm = "jpeg"
     if is_v1_image(data):
+        vorm = "v1"
         data = decode_v1(data, p2p_did or "") or b""
+        if not data:
+            return None, "v1-onleesbaar"
     if len(data) >= 5 and data[:3] == b"\xff\xd8\xff" and data[-2:] == b"\xff\xd9":
-        return data
-    return None
+        return data, vorm
+    return None, f"{vorm}-onbekend-formaat"

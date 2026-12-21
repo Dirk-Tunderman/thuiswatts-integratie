@@ -48,6 +48,7 @@ from .const import (
     COMMAND_EUFY,
     EUFY_FOTO_TIMEOUT,
     PATH_EUFY_FOTO,
+    PATH_EUFY_LIVE,
     AANZETTEN_DISABLED_BY,
     AANZETTEN_DOMAINS,
     COMMAND_AANZETTEN,
@@ -631,6 +632,8 @@ class Connection:
         # Eufy (DIR-2207): log in from our app, the devices, a ring with its photo; show only (eufy/manager.py)
         self.eufy = EufyManager(hass, self._schedule_push, hass.data.get(f"{DOMAIN}_eufy_cloud"))
         self.eufy.set_uploader(self._upload_foto)
+        self.eufy.set_signaal(self._eufy_signaal)
+        self.camera_geladen = False
         # Commands run beside the poll (DIR-2127), one at a time per device in the order they came: a slow or offline
         # lamp no longer holds up the next tap, nor the poll that brings it. Per device: the moment of its last command.
         self._opdracht_locks: dict[str, asyncio.Lock] = {}
@@ -922,7 +925,8 @@ class Connection:
             await self._execute_samsung(command_id, command.get("machine"), command.get("actie"))
             return
         if command.get("type") == COMMAND_EUFY:
-            await self._execute_eufy(command_id, command.get("actie"), command.get("geheim"))
+            await self._execute_eufy(command_id, command.get("actie"), command.get("geheim"), command.get("apparaat"),
+                                     command.get("sdp"), command.get("sessie"))
             return
         if command.get("type") == COMMAND_TOEVOEGEN:
             await self._execute_toevoegen(command_id, command.get("flow"), command.get("actie"), command.get("code"))
@@ -1058,18 +1062,31 @@ class Connection:
         self.ontdekt.start(flow_id, actie, code if isinstance(code, str) else None)
         await self._report_done(command_id, "bezig", None, refused=False)
 
-    async def _execute_eufy(self, command_id: str, actie: Any, geheim: Any) -> None:
+    async def _execute_eufy(self, command_id: str, actie: Any, geheim: Any, apparaat: Any = None, sdp: Any = None,
+                            sessie: Any = None) -> None:
         """A member's Eufy step (DIR-2207): log in, a captcha answer or a code (sealed in the app for this house), log
-        out, look again. Answered at once ("bezig"); the reports carry the outcome. Never a device command."""
+        out, look again; since DIR-2223 also a fresh picture or a live view of one camera, after a member's tap.
+        Answered at once ("bezig"); the reports carry the outcome. Never a command that changes a device."""
         reason: str | None = "remote control is switched off" if not self.remote_enabled else None
         if reason is None:
-            reason = self.eufy.refusal(actie, geheim)
+            reason = self.eufy.refusal(actie, geheim, apparaat)
+        if reason is None and actie == "live" and not self.camera_geladen:
+            reason = "camera platform not loaded"
+        if reason is None:
+            reason = self.eufy.start(actie, geheim, apparaat, sdp, sessie)
         if reason is not None:
             _LOGGER.warning("Refused Thuiswatts eufy %s (%s): %s", command_id, actie if actie in EUFY_ACTIES else "?", reason)
             await self._report_done(command_id, None, None, refused=True)
             return
-        self.eufy.start(actie, geheim)
         await self._report_done(command_id, "bezig", None, refused=False)
+
+    async def _eufy_signaal(self, bericht: dict[str, Any]) -> None:
+        """One WebRTC message of a live view (answer, candidate, end) to our server, for the member's app (DIR-2223)."""
+        await self.session.async_ensure_token_valid()
+        async with self._http.post(f"{self.server}{PATH_EUFY_LIVE}", json=bericht, headers=self._headers(),
+                                   timeout=ClientTimeout(total=EUFY_FOTO_TIMEOUT)) as resp:
+            if resp.status >= 400:
+                _LOGGER.debug("Thuiswatts Eufy live signal refused: %s", resp.status)
 
     async def _upload_foto(self, foto_id: str, data: bytes) -> bool:
         """The photo of a ring to our server, in parts (its Caddy takes 64 kB per request). True when it came in whole."""

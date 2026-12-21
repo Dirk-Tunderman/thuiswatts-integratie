@@ -28,13 +28,15 @@ from homeassistant.helpers.storage import Store
 from . import envelop
 from .cloud import EufyCloud, EufyFout, LoginStap
 from .fcm import FcmPush, gebeurtenis
+from .kijken import Kijken
 from .soort import soort_van
 
 _LOGGER = logging.getLogger(__name__)
 
 STORAGE_KEY = "thuiswatts_eufy"
 STORAGE_VERSION = 1
-ACTIES = frozenset({"inloggen", "captcha", "code", "uitloggen", "verversen"})
+ACTIES = frozenset({"inloggen", "captcha", "code", "uitloggen", "verversen", "foto", "live", "live_stop"})
+BEELD_ACTIES = frozenset({"foto", "live", "live_stop"})  # DIR-2223: watch only, after a member's tap
 LIJST_ELKE = 10 * 60  # seconds between device lists (battery and online change slowly; Eufy's own default)
 KIJK_ELKE = 30  # seconds between looks at the state while logged in (the list itself only every LIJST_ELKE)
 ONLINE_BINNEN = 60 * 60  # seconds: a device whose newest value is younger than this counts as online (Eufy has no flag)
@@ -88,6 +90,9 @@ class EufyManager:
         self._push_taak: asyncio.Task | None = None
         self._recent: dict[tuple[str, str, str], float] = {}
         self._nu_lijst = False  # a member's "verversen": the next round lists at once (and so sees a session Eufy ended)
+        self.kijken = Kijken(hass, changed)
+        self._meet_nu = False
+        self.bij_lijst: Callable[[], None] | None = None  # camera.py adds an entity for a new camera  # DIR-2223: measurement, fresh picture, live
 
     # ---- the report ----
     def report(self) -> dict[str, Any] | None:
@@ -97,9 +102,11 @@ class EufyManager:
             "v": 1,
             "sleutel": envelop.publiek(self._key),
             "staat": self._staat,
-            "apparaten": self._apparaten[:MAX_APPARATEN],
+            "apparaten": [self._met_beeld(a) for a in self._apparaten[:MAX_APPARATEN]],
             "gebeurtenissen": self._gebeurtenissen[:MAX_GEBEURTENISSEN],
         }
+        if live := self.kijken.live_rapport():
+            out["live"] = live
         if self._fout:
             out["fout"] = self._fout
         if self._captcha and self._staat == "captcha":  # never while "bezig": an old image is no question
@@ -111,6 +118,19 @@ class EufyManager:
         if self._sinds:
             out["sinds"] = self._sinds
         return out
+
+    def _met_beeld(self, a: dict[str, Any]) -> dict[str, Any]:
+        """A device with what DIR-2223 measured about watching it: codes only, never a value."""
+        meting, proef = self.kijken.meting.get(a["id"]), self.kijken.proef.get(a["id"])
+        if not meting and not proef:
+            return a
+        return {**a, **({"p2p": meting} if meting else {}), **({"beeld": proef} if proef else {})}
+
+    def beeld_apparaten(self) -> list[dict[str, Any]]:
+        return [a for a in self._apparaten if a.get("soort") in ("camera", "deurbel")]
+
+    def set_signaal(self, signaal: Callable[[dict[str, Any]], Awaitable[None]]) -> None:
+        self.kijken.signaal = signaal
 
     def set_enabled(self, enabled: bool) -> None:
         """The resident's off-switch: no Eufy traffic while remote is off."""
@@ -159,6 +179,8 @@ class EufyManager:
                             self._nu_lijst = False
                             await self._lijst()
                             laatste_lijst = time.monotonic()
+                        meet_nu, self._meet_nu = self._meet_nu, False
+                        await self.kijken.meet(self._cloud, self._apparaten, nu=meet_nu)
                         await self._zorg_push()
                     except EufyFout as err:
                         await self._fout_in_sessie(err)
@@ -195,23 +217,38 @@ class EufyManager:
         self._push_taak = None
 
     # ---- a member's step ----
-    def refusal(self, actie: Any, geheim: Any) -> str | None:
+    def refusal(self, actie: Any, geheim: Any, apparaat: Any = None) -> str | None:
         if actie not in ACTIES:
             return f"eufy action {actie!r} not allowed"
         if self._key is None:
             return "eufy not loaded yet"
+        if actie in ("foto", "live"):
+            if self._staat != "verbonden" or self._cloud is None:
+                return "eufy not logged in"
+            if not isinstance(apparaat, str) or not any(a["id"] == apparaat and a.get("soort") in ("camera", "deurbel") for a in self._apparaten):
+                return "not a camera of this house"
         if actie in ("inloggen", "captcha", "code") and not isinstance(geheim, dict):
             return "no sealed envelope"
         if actie in ("captcha", "code") and self._pending is None:
             return "no login in progress"
         return None
 
-    def start(self, actie: str, geheim: Any) -> None:
+    def start(self, actie: str, geheim: Any, apparaat: Any = None, sdp: Any = None, sessie: Any = None) -> str | None:
         """Answered at once by the caller ("bezig"); the step runs here and the reports carry its outcome."""
+        if actie == "foto":
+            self.hass.async_create_background_task(
+                self.kijken.foto(self._cloud, self._apparaten, apparaat, self._upload, self._nieuwe_gebeurtenis), "thuiswatts eufy foto")
+            return None
+        if actie == "live":
+            return self.kijken.start_live(self._cloud, self._apparaten, apparaat, sdp, sessie)
+        if actie == "live_stop":
+            self.kijken.stop_live(sessie if isinstance(sessie, str) else None)
+            return None
         if actie in ("inloggen", "captcha", "code"):
             self._zet("bezig", None)
             self._changed()
         self.hass.async_create_background_task(self._stap(actie, geheim), "thuiswatts eufy stap")
+        return None
 
     async def _stap(self, actie: str, geheim: Any) -> None:
         async with self._lock:
@@ -220,6 +257,7 @@ class EufyManager:
                     await self._uitloggen()
                 elif actie == "verversen":
                     self._nu_lijst = True
+                    self._meet_nu = True
                     self._wek.set()
                 else:
                     await self._inlogstap(actie, geheim)
@@ -291,6 +329,8 @@ class EufyManager:
             self._data.pop(veld, None)
         await self._store.async_save(self._data)
         self._apparaten, self._gebeurtenissen, self._gezien, self._sinds = [], [], set(), None
+        self.kijken.stop_live(None)
+        self.kijken.meting, self.kijken.proef, self.kijken.laatste_foto = {}, {}, {}
         self._zet("uit", None)
 
     async def _fout_in_sessie(self, err: EufyFout) -> None:
@@ -331,7 +371,21 @@ class EufyManager:
         if apparaten != self._apparaten:
             self._apparaten = apparaten
             self._changed()
+            if self.bij_lijst is not None:
+                self.bij_lijst()
         self._sinds = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+
+    async def _nieuwe_gebeurtenis(self, serial: str, soort: str) -> dict[str, Any]:
+        """An event of our own making (a fresh picture on a tap): shown like a ring, with its photo after."""
+        t = time.time()
+        gid = gebeurtenis_id(serial, soort, t)
+        item = {"id": gid, "apparaat": serial, "soort": soort, "t": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(t)), "foto": False}
+        self._gezien.add(gid)
+        self._gebeurtenissen = [item, *self._gebeurtenissen][:MAX_GEBEURTENISSEN]
+        self._data["gebeurtenissen"] = self._gebeurtenissen
+        self.hass.async_create_task(self._store.async_save(self._data))
+        self._changed()
+        return item
 
     async def _bericht(self, app_data: dict[str, str]) -> None:
         """One push from Eufy: a ring, motion, a person or a parcel becomes an event; with its picture when it has one."""
@@ -352,26 +406,38 @@ class EufyManager:
         item = {"id": gid, "apparaat": g["serial"], "soort": g["soort"], "t": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(g["t"])), "foto": False}
         self._gebeurtenissen = [item, *self._gebeurtenissen][:MAX_GEBEURTENISSEN]
         self._changed()  # the text and time first; the photo follows
-        if g.get("foto") and self._upload is not None:
+        # DIR-2223: why a ring has no photo goes in the report (foto_reden) and so in our logbook: v1, v2, none in the
+        # push, the download's failure. Never the photo, its address or a key.
+        reden = "geen-foto-in-push"
+        if g.get("foto") and self._upload is None:
+            reden = "geen-uploader"
+        elif g.get("foto"):
             data = None
             for wacht in FOTO_WACHT:
                 await asyncio.sleep(wacht)
                 try:
-                    data = await self._cloud.foto(g["foto"], g["serial"], g.get("station"))
+                    data, reden = await self._cloud.foto_met_reden(g["foto"], g["serial"], g.get("station"))
                     break
                 except EufyFout as err:
                     _LOGGER.debug("Thuiswatts Eufy photo: %s", err.status)
+                    reden = f"download-{err.status or 'fout'}"
                     if err.status != 404:
                         break
                 except Exception as err:  # noqa: BLE001 - no photo, the text stays
                     _LOGGER.debug("Thuiswatts Eufy photo: %s", type(err).__name__)
+                    reden = f"download-{type(err).__name__}"[:40]
                     break
-            if data and len(data) <= FOTO_MAX:
+            if data and len(data) > FOTO_MAX:
+                data, reden = None, "te-groot"
+            if data:
                 try:
                     item["foto"] = await self._upload(gid, data)
                 except Exception as err:  # noqa: BLE001 - no photo, the text stays
                     _LOGGER.debug("Thuiswatts Eufy photo upload: %s", type(err).__name__)
-            _LOGGER.debug("Thuiswatts Eufy photo: %s bytes, sent %s", len(data or b""), item["foto"])
+                if not item["foto"]:
+                    reden = f"{reden}-upload-mislukt"
+            _LOGGER.debug("Thuiswatts Eufy photo: %s bytes, sent %s (%s)", len(data or b""), item["foto"], reden)
+        item["foto_reden"] = reden
         self._data["gebeurtenissen"] = self._gebeurtenissen
         await self._store.async_save(self._data)
         self._changed()

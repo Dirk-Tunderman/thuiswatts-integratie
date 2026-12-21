@@ -81,6 +81,7 @@ OTHER_SENSOR_UNITS = frozenset({"%"})
 # command type "eufy" carries only the login steps; nothing in eufy/ operates a camera, doorbell, lock or alarm.
 COMMAND_EUFY = "eufy"
 PATH_EUFY_FOTO = "/api/assistent/ha/eufy/foto"
+PATH_EUFY_LIVE = "/api/assistent/ha/eufy/live"  # DIR-2223: the WebRTC answer and candidates of a live view
 EUFY_FOTO_TIMEOUT = 20  # seconds per part
 # TEST ONLY: `thuiswatts: eufy_cloud: http://127.0.0.1:5998` points Eufy at the fake cloud (tests/eufy_fake.py)
 CONF_EUFY_CLOUD = "eufy_cloud"

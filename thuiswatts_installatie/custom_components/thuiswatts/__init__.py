@@ -200,6 +200,13 @@ async def async_setup_entry(hass: HomeAssistant, entry: ThuiswattsConfigEntry) -
 
     # The switch first, so the loop knows whether the resident switched it off.
     await hass.config_entries.async_forward_entry_setups(entry, PLATFORMS)
+    # DIR-2223: Eufy cameras as hidden camera entities, only as go2rtc's source for a live view. A house where the
+    # camera platform does not load keeps its coupling: live is then refused, nothing else changes (P10).
+    try:
+        await hass.config_entries.async_forward_entry_setups(entry, [Platform.CAMERA])
+        connection.camera_geladen = True
+    except Exception as err:  # noqa: BLE001
+        _LOGGER.warning("Thuiswatts camera platform not loaded (%s); Eufy live is off", type(err).__name__)
     # Cancelled by Home Assistant when the entry unloads.
     entry.async_create_background_task(
         hass, connection.async_run(), f"{DOMAIN} poll {entry.entry_id}"
@@ -209,4 +216,5 @@ async def async_setup_entry(hass: HomeAssistant, entry: ThuiswattsConfigEntry) -
 
 async def async_unload_entry(hass: HomeAssistant, entry: ThuiswattsConfigEntry) -> bool:
     """Stop the loop (by unloading) and the switch."""
-    return await hass.config_entries.async_unload_platforms(entry, PLATFORMS)
+    platforms = [*PLATFORMS, *([Platform.CAMERA] if getattr(entry.runtime_data.connection, "camera_geladen", False) else [])]
+    return await hass.config_entries.async_unload_platforms(entry, platforms)
