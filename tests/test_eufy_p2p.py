@@ -250,8 +250,107 @@ async def main() -> None:
     station.close()
     await asyncio.sleep(0.1)
 
+    await live_vanzelf(h264)
+
     print(f"\n{PASS} ok, {FAIL} failed")
     sys.exit(1 if FAIL else 0)
+
+
+async def live_vanzelf(h264: list[bytes]) -> None:
+    """DIR-2226: two cameras on their own stations live at once; one kept going by live_houd, the other ends by itself,
+    and the kept one ends too once live_houd stops coming (nothing streams without someone watching)."""
+    print("live by itself: two stations at once, kept going by live_houd")
+    from thuiswatts.eufy import kijken as kmod
+    from homeassistant.components.camera.webrtc import WebRTCAnswer
+
+    oud = (kmod.LIVE_MAX, kmod.HOUD_TOT, kmod.LIVE_HARD)
+    kmod.LIVE_MAX, kmod.HOUD_TOT, kmod.LIVE_HARD = 2, 2, 8
+    tweede, did2 = "T8224P9876543210", "EUPRAKM-654321-ZYXWV"
+    stations = {SERIAL: FakeStation(h264, level2="ecc", herhaal=True, fps=15),
+                tweede: FakeStation(h264, level2="ecc", herhaal=True, fps=15, serial=tweede, did=did2)}
+    poorten = {sn: await st.open() for sn, st in stations.items()}
+    oud_init = p2p.P2PSessie.__init__
+
+    def init(self, station_sn, *a, **kw):
+        kw.update(lookup_poort=poorten[station_sn], broadcast=False)
+        oud_init(self, station_sn, *a, **kw)
+
+    p2p.P2PSessie.__init__ = init
+
+    class Cloud:
+        p2p_info = {SERIAL: {"did": DID, "servers": [], "lan": "127.0.0.1", "beheerder": ACCOUNT, "kanaal": 0},
+                    tweede: {"did": did2, "servers": [], "lan": "127.0.0.1", "beheerder": ACCOUNT, "kanaal": 0}}
+
+        def eigen_ids(self):
+            return {"gast-1"}
+
+        async def dsk_sleutels(self, sns):
+            return {sn: "DSKKEY" for sn in sns}
+
+        async def ciphers(self, cid, beheerder, station_sn):
+            return {"ecc": stations[station_sn].ecc_hex()} if cid == 7 else None
+
+    class Hass:
+        def async_create_background_task(self, coro, naam):
+            return asyncio.get_running_loop().create_task(coro)
+
+        def async_create_task(self, coro):
+            return asyncio.get_running_loop().create_task(coro)
+
+    class Camera:
+        def __init__(self):
+            self.aanbod, self.dicht = 0, 0
+
+        async def async_handle_async_webrtc_offer(self, sdp, sessie_id, bericht):
+            self.aanbod += 1
+            bericht(WebRTCAnswer("v=0 antwoord"))
+
+        def close_webrtc_session(self, sessie_id):
+            self.dicht += 1
+
+    camera = {SERIAL: Camera(), tweede: Camera()}
+    k = Kijken(Hass(), lambda: None)  # type: ignore[arg-type]
+    k.camera = camera.get
+    berichten: list[dict] = []
+
+    async def signaal(b):
+        berichten.append(b)
+
+    k.signaal = signaal
+    cloud = Cloud()
+    apparaten = [{"id": SERIAL, "soort": "camera", "station": None}, {"id": tweede, "soort": "deurbel", "station": None}]
+    sdp = "v=0\r\no=- 1 2 IN IP4 127.0.0.1\r\n"
+    check("two cameras start live", k.start_live(cloud, apparaten, SERIAL, sdp, "sessie-aaaa1") is None
+          and k.start_live(cloud, apparaten, tweede, sdp, "sessie-bbbb2") is None)
+    for _ in range(100):
+        if all(c.aanbod for c in camera.values()):
+            break
+        await asyncio.sleep(0.1)
+    check("both go2rtc offers made, at the same time (one live per station)", all(c.aanbod == 1 for c in camera.values())
+          and len(k.lives_rapport()) == 2, json.dumps(k.lives_rapport()))
+    for _ in range(5):  # the camera page stays open for 5 s: live_houd every second for the first camera only
+        check("live_houd keeps a running live", k.houd_live("sessie-aaaa1") is None) if _ == 0 else k.houd_live("sessie-aaaa1")
+        await asyncio.sleep(1)
+    eind = {b["sessie"]: b["reden"] for b in berichten if b["soort"] == "einde"}
+    check("the live without live_houd ended by itself after LIVE_MAX", eind.get("sessie-bbbb2") == "klaar-45s", json.dumps(eind))
+    check("the kept live still runs after more than LIVE_MAX", "sessie-aaaa1" not in eind and SERIAL in k.lives)
+    for _ in range(60):  # the page closed: no live_houd any more
+        if any(b["soort"] == "einde" and b["sessie"] == "sessie-aaaa1" for b in berichten):
+            break
+        await asyncio.sleep(0.1)
+    eind = {b["sessie"]: b["reden"] for b in berichten if b["soort"] == "einde"}
+    proef = k.proef.get(SERIAL) or {}
+    check("without live_houd the kept live ends too: niemand-kijkt", eind.get("sessie-aaaa1") == "niemand-kijkt", json.dumps(eind))
+    check("the try reports go2rtc's answer time, the seconds watched and the keeps", isinstance(proef.get("antwoord_ms"), int)
+          and proef.get("kijk_s", 0) >= 5 and proef.get("verlengd") == 5, json.dumps(proef))
+    check("each camera got its stop and its go2rtc session was closed", all(st.stops >= 1 for st in stations.values())
+          and all(c.dicht == 1 for c in camera.values()) and not k.lives)
+    check("a live_houd for a live that ended is refused", k.houd_live("sessie-aaaa1") == "no live with this session")
+    p2p.P2PSessie.__init__ = oud_init
+    kmod.LIVE_MAX, kmod.HOUD_TOT, kmod.LIVE_HARD = oud
+    for st in stations.values():
+        st.close()
+    await asyncio.sleep(0.1)
 
 
 if __name__ == "__main__":

@@ -28,15 +28,15 @@ from homeassistant.helpers.storage import Store
 from . import envelop
 from .cloud import EufyCloud, EufyFout, LoginStap
 from .fcm import FcmPush, gebeurtenis
-from .kijken import Kijken
+from .kijken import LIVE_V, Kijken
 from .soort import soort_van
 
 _LOGGER = logging.getLogger(__name__)
 
 STORAGE_KEY = "thuiswatts_eufy"
 STORAGE_VERSION = 1
-ACTIES = frozenset({"inloggen", "captcha", "code", "uitloggen", "verversen", "foto", "live", "live_stop"})
-BEELD_ACTIES = frozenset({"foto", "live", "live_stop"})  # DIR-2223: watch only, after a member's tap
+ACTIES = frozenset({"inloggen", "captcha", "code", "uitloggen", "verversen", "foto", "live", "live_stop", "live_houd"})
+BEELD_ACTIES = frozenset({"foto", "live", "live_stop", "live_houd"})  # DIR-2223: watch only, after a member's tap; live_houd DIR-2226
 LIJST_ELKE = 10 * 60  # seconds between device lists (battery and online change slowly; Eufy's own default)
 KIJK_ELKE = 30  # seconds between looks at the state while logged in (the list itself only every LIJST_ELKE)
 ONLINE_BINNEN = 60 * 60  # seconds: a device whose newest value is younger than this counts as online (Eufy has no flag)
@@ -107,6 +107,9 @@ class EufyManager:
         }
         if live := self.kijken.live_rapport():
             out["live"] = live
+        if lives := self.kijken.lives_rapport():
+            out["lives"] = lives  # DIR-2226: every running live (one per station)
+        out["live_v"] = LIVE_V
         if self._fout:
             out["fout"] = self._fout
         if self._captcha and self._staat == "captcha":  # never while "bezig": an old image is no question
@@ -244,6 +247,8 @@ class EufyManager:
         if actie == "live_stop":
             self.kijken.stop_live(sessie if isinstance(sessie, str) else None)
             return None
+        if actie == "live_houd":
+            return self.kijken.houd_live(sessie)
         if actie in ("inloggen", "captcha", "code"):
             self._zet("bezig", None)
             self._changed()
