@@ -245,3 +245,9 @@ assert by["climate.kamer"]["ba"] == kamer, "ba never goes under the budget"
 api.REPORT_BUDGET = 140_000
 json.dumps(report)
 print("ok sf en ba in het rapport")
+
+# DIR-2238: the address goes along only as postcode and number, and only when the house found one
+report = api.build_report(hass, "0.4.5", adres={"pc": "6511RD", "nr": 20})
+assert report["adres"] == {"pc": "6511RD", "nr": 20}, report.get("adres")
+assert "adres" not in api.build_report(hass, "0.4.5"), "no lookup yet: no field (the server keeps what it had)"
+print("ok adres in het rapport")

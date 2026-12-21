@@ -35,6 +35,7 @@ from homeassistant.helpers.config_entry_oauth2_flow import OAuth2Session
 from homeassistant.helpers.event import async_call_later
 from homeassistant.helpers.icon import async_get_icons
 
+from .adres import AdresZoeker
 from .bediening import COMMAND_BEDIEN, TABLE_DOMAINS, bedien_refusal, confirmation, report_fields
 from .bijwerken import core_state, find_addon, startup_refusal, supervisor_state, update_and_start
 from .herstel import COMMAND_HERSTEL, herstel_van
@@ -295,12 +296,14 @@ def build_report(
     samsung: dict[str, Any] | None = None,
     ontdekt: list[dict[str, Any]] | None = None,
     eufy: dict[str, Any] | None = None,
+    adres: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Build the report from the current states; called fresh for every poll.
 
     icons: from report_icons; each view-only item and each switched-off entity gets its icon.
     samsung: the local Samsung washers/dryers the manager found (DIR-2075), or None.
     ontdekt: the devices Home Assistant discovered (DIR-2090, ontdekt.py), or None.
+    adres: postcode and house number from the house's own location (DIR-2238, adres.py), or None; never a point.
     """
     entities = er.async_get(hass)
     devices = dr.async_get(hass)
@@ -521,6 +524,8 @@ def build_report(
         report["ontdekt"] = ontdekt
     if eufy is not None:
         report["eufy"] = eufy  # DIR-2207: state, devices and events, never a token or a password
+    if adres is not None:
+        report["adres"] = adres  # DIR-2238: only postcode and house number (or why none); the point stays in the house
     return report
 
 
@@ -634,6 +639,8 @@ class Connection:
         # Eufy (DIR-2207): log in from our app, the devices, a ring with its photo; show only (eufy/manager.py)
         self.eufy = EufyManager(hass, self._schedule_push, hass.data.get(f"{DOMAIN}_eufy_cloud"))
         self.eufy.set_uploader(self._upload_foto)
+        # The address for the waste calendar (DIR-2238): from HA's own location through PDOK, only postcode and number out
+        self.adres = AdresZoeker(hass, self._http)
         self.eufy.set_signaal(self._eufy_signaal)
         self.camera_geladen = False
         # Commands run beside the poll (DIR-2127), one at a time per device in the order they came: a slow or offline
@@ -656,6 +663,7 @@ class Connection:
         self.remote_enabled = enabled
         self.samsung.set_enabled(enabled)
         self.eufy.set_enabled(enabled)
+        self.adres.set_enabled(enabled)
         self.switch_ready.set()
 
     async def async_run(self) -> None:
@@ -678,6 +686,7 @@ class Connection:
         self.entry.async_create_background_task(self.hass, self._hartslag(), f"{DOMAIN} hartslag {self.entry.entry_id}")
         self.entry.async_create_background_task(self.hass, self._supervisor_kijk(), f"{DOMAIN} supervisor {self.entry.entry_id}")
         self.entry.async_create_background_task(self.hass, self.eufy.async_run(), f"{DOMAIN} eufy {self.entry.entry_id}")
+        self.entry.async_create_background_task(self.hass, self.adres.async_run(), f"{DOMAIN} adres {self.entry.entry_id}")
 
         while True:
             if not self.remote_enabled:
@@ -870,7 +879,7 @@ class Connection:
         except Exception as err:  # noqa: BLE001 - the report goes without the discovered devices
             _LOGGER.debug("Thuiswatts could not list the discovered devices (%s)", type(err).__name__)
             ontdekt = None
-        body = build_report(self.hass, self.version, await report_icons(self.hass), self.samsung.report(), ontdekt, eufy=self.eufy.report())
+        body = build_report(self.hass, self.version, await report_icons(self.hass), self.samsung.report(), ontdekt, eufy=self.eufy.report(), adres=self.adres.report())
         if direct:
             body["direct"] = True
         else:
