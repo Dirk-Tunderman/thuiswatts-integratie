@@ -158,6 +158,31 @@ async def main() -> None:
     await s.sluit()
     station.close()
 
+    print("a camera behind a base or chime (route A, attached): set-payload over level 2")
+    station = FakeStation(h264, level2="ecc")
+    poort = await station.open()
+    s = await sessie_naar(station, poort)
+    await s.verbind(5)
+    await s.level2(3)
+    check("attached start goes over level 2 as set-payload", s.start_live(1, gekoppeld=True) == "basis-l2")
+    j, _ = await eerste_jpeg(s)
+    check("attached start reached the base as 1350 with our key", station.start_cmd == p2p.CMD_SET_PAYLOAD and station.start_json and len(json.dumps(station.start_json)) > 256, str(station.start_json)[:160])
+    check("attached: a JPEG", j is not None)
+    await s.sluit()
+    station.close()
+    station = FakeStation(h264, level2="geweigerd")
+    poort = await station.open()
+    s = await sessie_naar(station, poort)
+    await s.verbind(5)
+    await s.level2(3)
+    try:
+        s.start_live(1, gekoppeld=True)
+        check("attached without a level-2 key is refused before anything is asked", False)
+    except p2p.P2PFout as err:
+        check("attached without a level-2 key is refused before anything is asked", err.reden == "geen-level2" and station.start_json is None)
+    await s.sluit()
+    station.close()
+
     print("no station at all")
     s = p2p.P2PSessie(SERIAL, DID, lan="127.0.0.1", broadcast=False, lookup_poort=9)
     try:
