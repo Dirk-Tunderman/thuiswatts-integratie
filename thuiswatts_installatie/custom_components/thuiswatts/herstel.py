@@ -13,7 +13,8 @@ verb, no arguments, only on an admin's tap in our app, and checked here again wh
 - not while a restart of ours runs, not while the unit starts or stops, at most HERSTEL_MAX_PER_UUR per hour;
 - never within HERSTEL_RUST s of the unit's last start, read from systemd itself: so also after a restart of Core
   nothing can restart it in a loop (systemd stops the unit after its 6th start within minutes, P1);
-- a unit that systemd gave up on (`failed`, start limit) is reset first;
+- the unit is always reset first (`ResetFailedUnit`): a unit systemd gave up on starts only after it, and an active
+  unit near systemd's start limit would otherwise be stopped and left off by the restart;
 - D-Bus "accepted" is no success: done is a new start of the unit and the Supervisor's API saying running.
 """
 
@@ -170,8 +171,10 @@ class Herstel:
         begin = time.monotonic()
         try:
             v = await unit_stand(bus, naam)
-            if v["active"] == "failed":  # systemd gave up on it (start limit): it starts only after a reset
-                await _roep(bus, SYSTEMD, "ResetFailedUnit", "s", [naam])
+            # Always reset first, also an active unit: it also clears systemd's start counter (5 starts in 30 min).
+            # Past that limit a RestartUnit STOPS the Supervisor and then refuses to start it (gate HA 21-12 17:37,
+            # "start-limit-hit"): a tap would leave it off. Our own limits (3 an hour, 5 min rest) stay the guard.
+            await _roep(bus, SYSTEMD, "ResetFailedUnit", "s", [naam])
             _LOGGER.warning("Thuiswatts herstel: restarting %s (was %s/%s) on our server's command", naam, v["active"], v["sub"])
             await _roep(bus, SYSTEMD, "RestartUnit", "ss", [naam, "replace"])
             u, api, failed = v, "?", 0

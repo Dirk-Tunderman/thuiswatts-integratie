@@ -135,7 +135,8 @@ def test_herstart_vastgelopen():
     STAND["fout"] = None
     uit = run(h.voer_uit(HASS, bus, naam))
     assert uit["staat"] == "klaar" and uit["na"]["api"] == "running" and uit["bijwerken"] == "ja", uit
-    assert "ResetFailedUnit" not in sd.calls and sd.calls.count("RestartUnit") == 1
+    # always reset first: past systemd's start limit a restart stops the Supervisor and leaves it off (gate HA 21-12)
+    assert sd.calls.index("ResetFailedUnit") < sd.calls.index("RestartUnit") and sd.calls.count("RestartUnit") == 1, sd.calls
     assert bus.dicht and not h.bezig and len(h.pogingen) == 1
 
 
