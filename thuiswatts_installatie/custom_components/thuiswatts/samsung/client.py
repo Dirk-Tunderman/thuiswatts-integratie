@@ -230,6 +230,8 @@ class SamsungClient:
         self._session: DtlsSession | None = None
         self._hrefs: set[str] = set()
         self.device_type: str | None = None  # Dutch kind or None
+        self._last: DtlsSession | None = None  # DIR-2207: kept after a failure, for trace()
+        self.step: str | None = None
 
     async def __aenter__(self) -> SamsungClient:
         await self.connect()
@@ -240,11 +242,20 @@ class SamsungClient:
 
     async def connect(self) -> None:
         session = DtlsSession(self.host, self.port, self._context_factory())
+        self._last = session
+        self.step = "handdruk"
         try:
             await session.connect()
         except DtlsError as err:
             raise SamsungError(err.reason, err.detail) from err
         self._session = session
+
+    def trace(self) -> dict[str, Any]:
+        """Where the last read stopped (DIR-2207): 'st' is handdruk or the CoAP path, plus the
+        session's own trace. Empty before any connect."""
+        if self._last is None:
+            return {}
+        return {"st": self.step, **self._last.trace()}
 
     def close(self) -> None:
         if self._session is not None:
@@ -254,6 +265,7 @@ class SamsungClient:
     async def _get(self, path: str) -> Any:
         if self._session is None or self._session.closed:
             raise SamsungError("closed", "no session")
+        self.step = path
         try:
             answer = await self._session.get(path)
         except DtlsError as err:

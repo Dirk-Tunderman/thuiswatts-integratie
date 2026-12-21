@@ -346,8 +346,12 @@ async def _port_alive(host: str, port: int, timeout: float, hello: list[bytes]) 
 
 
 def default_hello() -> list[bytes]:
-    """A ClientHello from a plain DTLS context, for a sweep without our identity (tests, tools)."""
-    return dtls.client_hello(SSL.Context(SSL.DTLS_METHOD))
+    """A ClientHello from a plain DTLS context in the appliances' profile, for a sweep without our identity (tests, tools)."""
+    from .certificate import classic_profile  # noqa: PLC0415 - certificate imports nothing of discovery
+
+    context = SSL.Context(SSL.DTLS_METHOD)
+    classic_profile(context)
+    return dtls.client_hello(context)
 
 
 async def sweep(

@@ -139,6 +139,36 @@ def fetch_cloud_uuid(timeout: float = 15.0) -> str | None:
     return None
 
 
+DTLS1_2 = 0xFEFD  # DTLS1_2_VERSION; pyOpenSSL has no name for it
+CURVES = b"prime256v1"
+SIGALGS = b"RSA+SHA256:ECDSA+SHA256:RSA+SHA1:ECDSA+SHA1"
+
+
+def classic_profile(context: SSL.Context) -> None:
+    """The DTLS 1.2 profile the appliances accept, as SmartThings-Local sets it (auth.py, read 21-12-2026).
+
+    DIR-2207: Home Assistant's OpenSSL (4.x) also offers DTLS 1.3, and then the ClientHello
+    carries a 1.3 key share: 1637 bytes in seven records on OpenSSL 4.1.1, where a Samsung
+    fridge failed (their #137). Capped at 1.2, with P-256 only, their order of signature
+    algorithms and no session ticket, it is one record of about 200 bytes. Each setting is
+    best effort: a pyOpenSSL that lacks one still offers what the appliance takes.
+    """
+    try:
+        context.set_max_proto_version(DTLS1_2)
+    except (AttributeError, SSL.Error):
+        context.set_options(getattr(SSL, "OP_NO_TLSv1_3", 0))  # the same bit as SSL_OP_NO_DTLSv1_3
+    context.set_options(SSL.OP_NO_TICKET)
+    try:
+        from OpenSSL._util import lib  # noqa: PLC0415 - the raw setters pyOpenSSL does not wrap
+
+        for name, value in (("SSL_CTX_set1_curves_list", CURVES), ("SSL_CTX_set1_sigalgs_list", SIGALGS)):
+            setter = getattr(lib, name, None)
+            if setter is None or setter(context._context, value) != 1:  # noqa: SLF001
+                _LOGGER.debug("Samsung: %s not set", name)
+    except Exception as err:  # noqa: BLE001 - the profile helps; without it the handshake may still work
+        _LOGGER.debug("Samsung: profile setters unavailable (%s)", type(err).__name__)
+
+
 def build_context(cert_pem: bytes, key_pem: bytes, *, pin_cipher: bool = True) -> SSL.Context:
     """A DTLS 1.2 client context with our certificate, offering only the appliance's cipher.
 
@@ -150,7 +180,8 @@ def build_context(cert_pem: bytes, key_pem: bytes, *, pin_cipher: bool = True) -
     not verify theirs (no accepted signer exists for these units), so VERIFY_NONE — the
     device's own choice, not a check we bypass.
     """
-    context = SSL.Context(SSL.DTLS_METHOD)  # DTLS 1.2 is what this negotiates
+    context = SSL.Context(SSL.DTLS_METHOD)
+    classic_profile(context)
     context.set_verify(SSL.VERIFY_NONE, lambda *_: True)
     if pin_cipher:
         with _suppress_openssl():

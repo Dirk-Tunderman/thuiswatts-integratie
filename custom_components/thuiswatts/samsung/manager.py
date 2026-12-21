@@ -35,7 +35,7 @@ from .client import ACTIONS, SamsungClient, SamsungError
 _LOGGER = logging.getLogger(__name__)
 
 REFRESH_SECONDS = 60  # between full reads of the appliances
-CONNECT_TIMEOUT = 20  # a whole read of one appliance
+CONNECT_TIMEOUT = 50  # a whole read of one appliance: the handshake (dtls.HANDSHAKE_TIMEOUT, 35 s) plus the reads (DIR-2207, was 20)
 MAX_MACHINES = 32  # appliances in one report (each one read; this only bounds the report)
 READ_CONCURRENCY = 8  # appliances read at the same time in one round
 MAX_SUBNET_HOSTS = 256  # a /24's worth per adapter; a wider subnet is clipped to this
@@ -273,9 +273,9 @@ class SamsungManager:
             return _wire(data, client.device_type)
         except SamsungError as err:
             return {"s": _status_for(err.reason), "r": err.reason[:40], "k": client.device_type,
-                    "ol": dtls.openssl_text(err.detail), "_alert": dtls.device_alert(err.detail)}
+                    "ol": dtls.openssl_text(err.detail), "_alert": dtls.device_alert(err.detail), **_trace(client)}
         except (TimeoutError, OSError) as err:
-            return {"s": "onbereikbaar", "r": type(err).__name__, "k": client.device_type}
+            return {"s": "onbereikbaar", "r": type(err).__name__, "k": client.device_type, **_trace(client)}
         finally:
             client.close()
 
@@ -316,6 +316,28 @@ def _wire(data: dict[str, Any], kind: str | None) -> dict[str, Any]:
         "w": data.get("watt"),
         "wh": data.get("wh"),
     }
+
+
+_STEP_SAFE = re.compile(r"[^\w/.-]")
+
+
+def _trace(client: SamsungClient) -> dict[str, Any]:
+    """Where a failed read stopped (DIR-2207), in short report fields: st (handdruk or the CoAP
+    path), lb (the device's last DTLS message), ts (OpenSSL's state), pi/pu (datagrams in/out),
+    hd (handshake seconds, only when it finished). Never an address."""
+    t = client.trace()
+    if not t:
+        return {}
+    out: dict[str, Any] = {
+        "st": _STEP_SAFE.sub("", str(t.get("st") or ""))[:30] or None,
+        "lb": t.get("lb"),
+        "ts": t.get("ts"),
+        "pi": int(t.get("pi") or 0),
+        "pu": int(t.get("pu") or 0),
+    }
+    if isinstance(t.get("hd"), (int, float)):
+        out["hd"] = t["hd"]
+    return out
 
 
 def _status_for(reason: str) -> str:

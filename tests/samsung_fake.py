@@ -33,7 +33,7 @@ import sys
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "custom_components"))
-from thuiswatts.samsung import cbor, coap, discovery  # noqa: E402
+from thuiswatts.samsung import cbor, coap, discovery, dtls  # noqa: E402
 
 MTU = 1200
 
@@ -71,8 +71,15 @@ DTLS1_2 = 0xFEFD  # DTLS1_2_VERSION; pyOpenSSL has no name for it
 class FakeWasher:
     """A Samsung appliance on 127.0.0.1:<port>, DTLS + CoAP/OCF, real resource names."""
 
-    def __init__(self, kind: str = "wasmachine", *, model: str = "WW90T554AAE", name: str = "Wasmachine", remote: bool = True, power: bool = True, ciphers: str | None = None) -> None:
+    def __init__(self, kind: str = "wasmachine", *, model: str = "WW90T554AAE", name: str = "Wasmachine", remote: bool = True, power: bool = True, ciphers: str | None = None, tizen: bool = False, quiet: str | None = None) -> None:
         self.kind = kind
+        # DIR-2207: tizen = drop a datagram that holds more than one DTLS record, as TizenRT on the real
+        # appliances does (SmartThings-Local, coap.split_dtls: "send each as its own UDP datagram or TizenRT
+        # drops them"). quiet = "handdruk": silent after its first flight; "lezen": the handshake, then no CoAP answer.
+        self.tizen = tizen
+        self.quiet = quiet
+        self.dropped = 0
+        self._silent: set[Any] = set()
         self.ciphers = ciphers  # DIR-2207: a device that offers other ciphers than the real appliances (None = OpenSSL's)
         self.model = model
         self.name = name
@@ -212,18 +219,27 @@ class FakeWasher:
             self._transport.sendto(data, addr)
 
     def _on_datagram(self, data: bytes, addr: Any) -> None:
+        if self.tizen and len(dtls.split_records(data)) > 1:
+            self.dropped += 1
+            return
+        if addr in self._silent:
+            return
         conn = self._conn_for(addr)
         conn.bio_write(data)
         try:
             conn.do_handshake()
         except SSL.WantReadError:
             self._flush(conn, addr)
+            if self.quiet == "handdruk":
+                self._silent.add(addr)
             return
         except SSL.Error:
             self._flush(conn, addr)
             self._peers.pop(addr, None)
             return
         self._flush(conn, addr)
+        if self.quiet == "lezen":
+            return
         while True:
             try:
                 plain = conn.recv(65536)
