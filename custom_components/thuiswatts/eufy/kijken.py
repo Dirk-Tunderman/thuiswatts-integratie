@@ -377,6 +377,7 @@ class Kijken:
                     with suppress(Exception):
                         camera.close_webrtc_session(sessie_id)
                 lv["voeding"].stop()
+                proef["go2rtc_kb"] = round(getattr(lv["voeding"], "gelezen", 0) / 1024)
                 self._eind(proef, sessie, t0)
                 proef["codec_browser"] = "h265-meeste-browsers-niet" if proef.get("codec") == "h265" else None
                 if sessie is not None:

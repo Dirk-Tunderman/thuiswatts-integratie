@@ -92,7 +92,9 @@ class EufyLiveView(HomeAssistantView):
         kijken = hass.data.get(DATA_KIJKEN)
         voeding = kijken.voeding(token) if kijken is not None and isinstance(token, str) and len(token) < 80 else None
         if voeding is None:
+            _LOGGER.debug("Thuiswatts Eufy live view: no live for this path")
             return web.Response(status=404)
+        _LOGGER.debug("Thuiswatts Eufy live view: go2rtc reads")
         resp = web.StreamResponse(headers={"Content-Type": "application/octet-stream", "Cache-Control": "no-store"})
         await resp.prepare(request)
         q = voeding.lezer()

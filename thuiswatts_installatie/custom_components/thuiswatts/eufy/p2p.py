@@ -334,10 +334,13 @@ def codec_van(buf: bytes) -> str | None:
         if p > 64 or p >= len(buf):
             break
         b = buf[p]
-        if ((b >> 1) & 0x3F) in (32, 33, 34):
-            return "h265"
+        if b & 0x80:  # forbidden bit: no NAL header
+            continue
         if (b & 0x1F) in (7, 8):
             return "h264"
+        # an HEVC parameter set has layer 0 and temporal id 1 in its second byte; an H.264 P-slice (0x41) never does
+        if ((b >> 1) & 0x3F) in (32, 33, 34) and p + 1 < len(buf) and buf[p + 1] == 0x01:
+            return "h265"
     return None
 
 
