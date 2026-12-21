@@ -1110,6 +1110,12 @@ class Connection:
         async def run() -> None:
             uit = await herstel.voer_uit(self.hass, bus, naam)
             self._herstel = {"id": command_id, "voor": voor, **uit}
+            # the Supervisor's own state in the same report, not up to SUPERVISOR_KIJK s later: the admin's row
+            # said "Supervisor weg" next to "weer running" (gate run 21-12)
+            try:
+                self._supervisor = await supervisor_state(self.hass)
+            except Exception as err:  # noqa: BLE001 - the watch loop reads it again within SUPERVISOR_KIJK s
+                _LOGGER.debug("Thuiswatts herstel: Supervisor state after the restart not read (%s)", err)
             self._schedule_push()
 
         self.hass.async_create_background_task(run(), "thuiswatts_herstel")
