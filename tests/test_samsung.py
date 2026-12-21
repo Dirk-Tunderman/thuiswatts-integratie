@@ -502,8 +502,86 @@ async def test_refuses_twice() -> None:
         w.stop()
 
 
+def test_classic_profile() -> None:
+    print("DIR-2207: our ClientHello is the classic DTLS 1.2 profile, one record (no 1.3 key share)")
+    from thuiswatts.samsung import dtls
+
+    _, cert, key = generate_identity()
+    hello = dtls.client_hello(build_context(cert, key))
+    records = [r for d in hello for r in dtls.split_records(d)]
+    check("one datagram, one record", len(hello) == 1 and len(records) == 1, f"{len(hello)} datagrams, {len(records)} records")
+    check("small: no DTLS 1.3 key share (SmartThings-Local #137: 1258 bytes in seven records)", sum(map(len, hello)) < 400, str(sum(map(len, hello))))
+    plain = discovery.default_hello()
+    check("a sweep without our identity sends the same profile", len(plain) == 1 and len(plain[0]) < 400, str([len(d) for d in plain]))
+
+
+async def test_tizen_one_record() -> None:
+    print("DIR-2207: every DTLS record in its own datagram, or TizenRT drops it (Joost's machines: handshake hangs)")
+    w = FakeWasher(kind="wasmachine", model="WW90T554AAE", name="Wasmachine", power=True, tizen=True)
+    port = await w.start()
+    _, cert, key = generate_identity()
+    mgr = _manager(cert, key, [("127.0.0.1", port)])
+    try:
+        await mgr.async_refresh()
+        m = mgr.report()["machines"]
+        check("read through a TizenRT-like device", len(m) == 1 and m[0].get("di") and m[0].get("k") == "wasmachine", str(m))
+        check("it dropped nothing of ours", w.dropped == 0, f"dropped {w.dropped}")
+    finally:
+        w.stop()
+
+
+async def test_trace_handshake() -> None:
+    print("DIR-2207: a device that goes silent in the handshake: the report says how far it came")
+    from thuiswatts.samsung import dtls, manager
+
+    old = (dtls.HANDSHAKE_TIMEOUT, manager.CONNECT_TIMEOUT)
+    dtls.HANDSHAKE_TIMEOUT, manager.CONNECT_TIMEOUT = 3.0, 6.0
+    w = FakeWasher(kind="droger", power=True, quiet="handdruk")
+    port = await w.start()
+    _, cert, key = generate_identity()
+    mgr = _manager(cert, key, [("127.0.0.1", port)])
+    try:
+        await mgr.async_refresh()
+        m = mgr.report()["machines"]
+        e = m[0] if m else {}
+        check("onbereikbaar, timeout in the handshake", e.get("s") == "onbereikbaar" and e.get("r") == "timeout" and e.get("st") == "handdruk", str(e))
+        check("the device's last message: ServerHelloDone", e.get("lb") == "ServerHelloDone", str(e.get("lb")))
+        check("OpenSSL's state and the datagram counts", bool(e.get("ts")) and e.get("pi", 0) >= 1 and e.get("pu", 0) >= 2, str(e))
+        check("no handshake time when it never finished", e.get("hd") is None, str(e.get("hd")))
+    finally:
+        dtls.HANDSHAKE_TIMEOUT, manager.CONNECT_TIMEOUT = old
+        w.stop()
+
+
+async def test_trace_read() -> None:
+    print("DIR-2207: a device that finishes the handshake and then never answers CoAP")
+    from thuiswatts.samsung import dtls, manager
+
+    old = (dtls.HANDSHAKE_TIMEOUT, manager.CONNECT_TIMEOUT)
+    dtls.HANDSHAKE_TIMEOUT, manager.CONNECT_TIMEOUT = 3.0, 4.0
+    w = FakeWasher(kind="wasmachine", power=True, quiet="lezen")
+    port = await w.start()
+    _, cert, key = generate_identity()
+    mgr = _manager(cert, key, [("127.0.0.1", port)])
+    try:
+        await mgr.async_refresh()
+        m = mgr.report()["machines"]
+        e = m[0] if m else {}
+        check("stopped while reading /oic/res", e.get("s") == "onbereikbaar" and e.get("st") == "/oic/res", str(e))
+        check("handshake done, with its time", isinstance(e.get("hd"), (int, float)) and e["hd"] < 3, str(e.get("hd")))
+        check("the device's last message was its Finished", e.get("lb") == "Finished", str(e.get("lb")))
+        check("no address in the entry", "127.0.0.1" not in str(e), str(e))
+    finally:
+        dtls.HANDSHAKE_TIMEOUT, manager.CONNECT_TIMEOUT = old
+        w.stop()
+
+
 async def main() -> None:
     test_codecs()
+    test_classic_profile()
+    await test_tizen_one_record()
+    await test_trace_handshake()
+    await test_trace_read()
     test_certificate()
     test_kind_map()
     await test_laundry()
@@ -524,4 +602,4 @@ async def main() -> None:
     sys.exit(1 if FAIL else 0)
 
 
-asyncio.run(asyncio.wait_for(main(), 90))
+asyncio.run(asyncio.wait_for(main(), 150))

@@ -23,7 +23,10 @@ from . import coap
 _LOGGER = logging.getLogger(__name__)
 
 MTU = 1200  # bytes of DTLS per datagram: fits any home network
-HANDSHAKE_TIMEOUT = 15.0
+# DIR-2207: was 15 s. Some washers and dryers leave Wi-Fi for about ten seconds after their
+# own handshake flight (SmartThings-Local #20); 35 s covers OpenSSL's retransmissions at
+# 1, 2, 4, 8 and 16 s, so a device that comes back still gets our next one.
+HANDSHAKE_TIMEOUT = 35.0
 ACK_TIMEOUT = 2.0  # CoAP's first retransmission
 MAX_RETRANSMIT = 3
 RECORD_HEADER = 13
@@ -51,18 +54,48 @@ def split_records(data: bytes) -> list[bytes]:
     return records
 
 
-def pack(records: list[bytes], mtu: int = MTU) -> list[bytes]:
-    """Records into datagrams of at most `mtu` bytes; a record is never split."""
-    out: list[bytes] = []
-    current = b""
-    for record in records:
-        if current and len(current) + len(record) > mtu:
-            out.append(current)
-            current = b""
-        current += record
-    if current:
-        out.append(current)
-    return out
+def pack(records: list[bytes]) -> list[bytes]:
+    """One DTLS record per datagram (DIR-2207).
+
+    TizenRT on the appliances drops a datagram that holds more than one record
+    (SmartThings-Local, coap.split_dtls: "send each as its own UDP datagram or TizenRT
+    drops them"). We used to put records together up to the MTU, so our second flight
+    (certificate, key exchange, Finished) never arrived and Joost's machines timed out.
+    set_ciphertext_mtu keeps every record under the MTU."""
+    return [r for r in records if r]
+
+
+HANDSHAKE_NAMES = {
+    0: "HelloRequest", 1: "ClientHello", 2: "ServerHello", 3: "HelloVerifyRequest", 11: "Certificate",
+    12: "ServerKeyExchange", 13: "CertificateRequest", 14: "ServerHelloDone", 15: "CertificateVerify",
+    16: "ClientKeyExchange", 20: "Finished",
+}
+
+
+def last_message(data: bytes) -> str | None:
+    """The name of the last DTLS message in a datagram from the device (DIR-2207), for the report.
+
+    Handshake records in epoch 0 are readable (their type); a handshake record after the
+    device's ChangeCipherSpec is encrypted, and in a handshake that is its Finished."""
+    name = None
+    for record in split_records(data):
+        if len(record) < RECORD_HEADER:
+            continue
+        ctype, epoch = record[0], int.from_bytes(record[3:5], "big")
+        if ctype == 20:
+            name = "ChangeCipherSpec"
+        elif ctype == 21:
+            name = "Alert" if epoch else f"Alert {record[RECORD_HEADER + 1] if len(record) > RECORD_HEADER + 1 else '?'}"
+        elif ctype == 23:
+            name = "Data"
+        elif ctype == 22 and epoch:
+            name = "Finished"
+        elif ctype == 22:
+            body, pos = record[RECORD_HEADER:], 0
+            while pos + 12 <= len(body):
+                name = HANDSHAKE_NAMES.get(body[pos], f"Handshake {body[pos]}")
+                pos += 12 + int.from_bytes(body[pos + 9 : pos + 12], "big")
+    return name
 
 
 def client_hello(context: SSL.Context) -> list[bytes]:
@@ -169,10 +202,27 @@ class DtlsSession:
         self._closed = False
         self.peer_certificate: Any = None
         self.on_notify: Callable[[coap.Message], None] | None = None
+        # DIR-2207: how far a handshake came, for the report when it stops
+        self.last_from_device: str | None = None
+        self.datagrams_in = 0
+        self.datagrams_out = 0
+        self._started: float | None = None
+        self.handshake_s: float | None = None
+
+    def trace(self) -> dict[str, Any]:
+        """How far this session came (DIR-2207): the device's last message, OpenSSL's state,
+        the datagrams each way and the handshake time when it finished. Never an address."""
+        state = None
+        with suppress(Exception):
+            raw = self._ssl.get_state_string()
+            state = _NOT_SAFE.sub("", raw.decode("ascii", "replace") if isinstance(raw, bytes) else str(raw)).strip()[:40] or None
+        return {"lb": self.last_from_device, "ts": state, "pi": self.datagrams_in, "pu": self.datagrams_out, "hd": self.handshake_s}
 
     # --- the socket and OpenSSL ---
-    async def connect(self, timeout: float = HANDSHAKE_TIMEOUT) -> None:
+    async def connect(self, timeout: float | None = None) -> None:
+        timeout = HANDSHAKE_TIMEOUT if timeout is None else timeout
         loop = asyncio.get_running_loop()
+        self._started = loop.time()
         transport, protocol = await loop.create_datagram_endpoint(
             lambda: _Udp(self._received, self._lost), remote_addr=(self.host, self.port)
         )
@@ -187,6 +237,7 @@ class DtlsSession:
         if self._failed:
             self.close()
             raise self._failed
+        self.handshake_s = round(loop.time() - self._started, 1)
         with suppress(Exception):
             self.peer_certificate = self._ssl.get_peer_certificate()
 
@@ -203,6 +254,7 @@ class DtlsSession:
         if data and self._udp and self._udp.transport:
             for datagram in pack(split_records(data)):
                 self._udp.transport.sendto(datagram)
+                self.datagrams_out += 1
 
     def _arm_timer(self) -> None:
         if self._timer:
@@ -240,6 +292,8 @@ class DtlsSession:
     def _received(self, data: bytes) -> None:
         if self._closed:
             return
+        self.datagrams_in += 1
+        self.last_from_device = last_message(data) or self.last_from_device
         self._ssl.bio_write(data)
         if not self._ready.is_set():
             self._step()
