@@ -25,6 +25,7 @@ from homeassistant.core import HomeAssistant
 from homeassistant.helpers.aiohttp_client import async_get_clientsession
 
 from . import crypto
+from .p2p import lan_ip, lookup_servers
 from .soort import batterij, laatst_gezien, soort_van
 
 _LOGGER = logging.getLogger(__name__)
@@ -95,6 +96,8 @@ class EufyCloud:
         self._captcha_id: str | None = None
         self.server_key_hex = crypto.SERVER_STATIC_PUBLIC_KEY_HEX
         self.p2p: dict[str, str] = {}  # station serial -> p2p_did, for the v1 pictures
+        # DIR-2223: per serial what a P2P session needs from the cloud record (kept in memory only, never reported)
+        self.p2p_info: dict[str, dict[str, Any]] = {}
 
     # ---- plumbing ----
     @property
@@ -297,6 +300,16 @@ class EufyCloud:
             station = ouder or (raw.get("station_sn") if isinstance(raw.get("station_sn"), str) and raw.get("station_sn") else None) or sn
             if isinstance(raw.get("p2p_did"), str) and raw["p2p_did"]:
                 self.p2p[sn] = raw["p2p_did"]
+            member = raw.get("member") if isinstance(raw.get("member"), dict) else {}
+            conn = raw.get("app_conn") or raw.get("p2p_conn")
+            self.p2p_info[sn] = {
+                "did": raw["p2p_did"] if isinstance(raw.get("p2p_did"), str) and raw["p2p_did"] else None,
+                "servers": lookup_servers(conn if isinstance(conn, str) else None),
+                "lan": lan_ip(raw),
+                "beheerder": member.get("admin_user_id") if isinstance(member.get("admin_user_id"), str) and member.get("admin_user_id") else None,
+                "kanaal": raw["device_channel"] if isinstance(raw.get("device_channel"), int) else 0,
+                "categorie": raw["category"] if isinstance(raw.get("category"), str) and raw["category"] else "eufy_security",
+            }
             soort = soort_van(raw.get("device_type"), raw.get("device_model"))
             uit.append({
                 "serial": sn, "naam": raw.get("device_name") or raw.get("device_alias_name") or raw.get("alias_name"),
@@ -304,6 +317,35 @@ class EufyCloud:
                 "batterij": batterij(raw, soort), "gezien": laatst_gezien(raw), "station": station if station != sn else None,
             })
         return uit
+
+    def eigen_ids(self) -> set[str]:
+        a = self.auth or {}
+        return {str(v) for v in (a.get("user_id"), a.get("account_user_id")) if v}
+
+    async def dsk_sleutels(self, stations: list[str]) -> dict[str, str]:
+        """The DSK key per station, for the cloud lookup of a P2P session (DIR-2223). Read only: Eufy hands out the
+        key the account may use; nothing on a device changes."""
+        lijst = [{"invalid_dsk": "", "device_sn": sn, "category": (self.p2p_info.get(sn) or {}).get("categorie") or "eufy_security"} for sn in stations]
+        res = await self.post(self.host("devicerelation"), "/app/devicerelation/get_dsk_keys",
+                              {"device_dsks": lijst, "invalid_dsks": {sn: "" for sn in stations}, "station_sns": stations})
+        uit: dict[str, str] = {}
+        for k in (res or {}).get("device_dsks") or []:
+            if isinstance(k, dict) and isinstance(k.get("device_sn"), str) and isinstance(k.get("dsk_key"), str) and k["dsk_key"]:
+                uit[k["device_sn"]] = k["dsk_key"]
+        return uit
+
+    async def ciphers(self, cipher_id: int, beheerder: str, station: str) -> dict[str, str] | None:
+        """The private keys of a station's cipher, for the level-2 key of a P2P session (DIR-2223). Read only."""
+        res = await self.post(self.eufylife_host(), "/v3/app/cipher/get_ciphers",
+                              {"cipher_ids": [cipher_id], "user_id": beheerder, "station_sn": station}, familie="eufylife")
+        lijst = res if isinstance(res, list) else ((res or {}).get("ciphers") or (res or {}).get("data") or []) if isinstance(res, dict) else []
+        kies = next((c for c in lijst if isinstance(c, dict) and _type(c.get("cipher_id")) == cipher_id), None)
+        if kies is None or (not kies.get("ecc_private_key") and lijst and isinstance(lijst[0], dict) and lijst[0].get("ecc_private_key")):
+            kies = lijst[0] if lijst and isinstance(lijst[0], dict) else kies
+        if not kies:
+            return None
+        uit = {k: str(kies[v]) for k, v in (("ecc", "ecc_private_key"), ("rsa", "private_key")) if isinstance(kies.get(v), str) and kies[v]}
+        return uit or None
 
     def p2p_van(self, serial: str, station: str | None) -> str | None:
         return self.p2p.get(station or "") or self.p2p.get(serial)
@@ -326,8 +368,14 @@ class EufyCloud:
         return p.scheme == "https" and not p.username and not p.port and bool(MEDIA_HOST.match(p.hostname or ""))
 
     async def foto(self, url: str, serial: str, station: str | None) -> bytes | None:
-        if not self.auth or not self.media_toegestaan(url):
-            return None
+        return (await self.foto_met_reden(url, serial, station))[0]
+
+    async def foto_met_reden(self, url: str, serial: str, station: str | None) -> tuple[bytes | None, str]:
+        """(JPEG, jpeg|v1|v2) or (None, why not); EufyFout for a refused or failed download (DIR-2223: the reason is logged)."""
+        if not self.auth:
+            return None, "niet-ingelogd"
+        if not self.media_toegestaan(url):
+            return None, "host-niet-toegestaan"
         headers = {"x-auth-token": self.auth["token"], "gtoken": crypto.gtoken(self.auth.get("account_user_id") or self.auth["user_id"]),
                    "app-name": APP_NAME, "model-type": "PHONE", "user-agent": self.toestel.get("ua") or "Dalvik/2.1.0"}
         async with self.http.get(url, headers=headers, allow_redirects=False, timeout=ClientTimeout(total=15)) as resp:
@@ -335,7 +383,7 @@ class EufyCloud:
                 naar = resp.headers.get("Location", "")
                 p = urlsplit(naar)
                 if not (self.test_url and naar.startswith(self.test_url + "/")) and not (p.scheme == "https" and S3_HOST.match(p.hostname or "")):
-                    return None
+                    return None, "doorverwijzing-niet-toegestaan"
                 async with self.http.get(naar, allow_redirects=False, timeout=ClientTimeout(total=15)) as r2:
                     if r2.status != 200:
                         raise EufyFout("foto", status=r2.status)
@@ -347,8 +395,8 @@ class EufyCloud:
             else:
                 data = await _lees_alles(resp)
         if len(data) > MEDIA_MAX:
-            return None
-        return crypto.picture(data, self.p2p_van(serial, station))
+            return None, "te-groot"
+        return crypto.picture_met_reden(data, self.p2p_van(serial, station))
 
 
 async def _lees_alles(resp: Any) -> bytes:

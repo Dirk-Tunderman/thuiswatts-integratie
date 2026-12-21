@@ -75,6 +75,8 @@ class Nep:
         self.schrijvers: list[asyncio.StreamWriter] = []
         self.fotos: dict[str, bytes] = {}
         self.base = ""
+        self.station = None  # DIR-2223: the stand-in P2P station behind Voordeur (eufy_station.py), with --station-poort
+        self.station_ip: str | None = None
 
     # ---- wire helpers ----
     def ok(self, share: str | None, data: Any) -> web.Response:
@@ -161,6 +163,14 @@ class Nep:
             return self.ok(share, {"house_infos": [{"house_id": "nep-huis"}]})
         if pad == "/app/house/get_devs_list":
             return self.ok(share, {"devices": self.apparaten()})
+        if pad == "/app/devicerelation/get_dsk_keys":  # DIR-2223: read only, the key of a P2P lookup
+            self.stand["dsk"] = self.stand.get("dsk", 0) + 1
+            return self.ok(share, {"device_dsks": [{"device_sn": sn, "dsk_key": "NEPDSK0123456789"} for sn in body.get("station_sns") or []]})
+        if pad == "/v3/app/cipher/get_ciphers":  # DIR-2223: the station's level-2 key, for the owner's id only
+            self.stand["ciphers"] = self.stand.get("ciphers", 0) + 1
+            if self.station is None or body.get("user_id") != "nep-beheerder" or 7 not in (body.get("cipher_ids") or []):
+                return self.ok(share, [])
+            return self.ok(share, [{"cipher_id": 7, "ecc_private_key": self.station.ecc_hex()}])
         if pad == "/app/push/register_push_token":
             self.stand["push_token"] = body.get("token")
             return self.ok(share, {})
@@ -200,7 +210,9 @@ class Nep:
             {"device_sn": "T8030P23NEP00001", "device_name": "HomeBase", "device_model": "T8030", "device_type": 18, "p2p_did": "EUFYNEP-123456-ABCDE",
              "params": [{"param_type": 1131, "param_value": "1", "update_time": nu - 60}]},
             {"device_sn": "T8214P10NEP00002", "device_name": "Voordeur", "device_model": "T8214", "device_type": 94, "station_sn": "T8214P10NEP00002",
-             "p2p_did": "EUFYNEP-654321-FGHIJ", "params": [{"param_type": 1101, "param_value": 87, "update_time": nu - 120}]},
+             "p2p_did": "EUFYNEP-654321-FGHIJ", "member": {"admin_user_id": "nep-beheerder"},  # shared with us by its owner
+             "params": [{"param_type": 1101, "param_value": 87, "update_time": nu - 120},
+                        *([{"param_type": 1176, "param_value": self.station_ip, "update_time": nu - 30}] if self.station_ip else [])]},
             {"device_sn": "T8160P11NEP00003", "device_name": "Oprit", "device_model": "T8160", "device_type": 19, "parent_sn": "T8030P23NEP00001",
              "params": [{"param_type": 1101, "param_value": 64, "update_time": nu - 3 * 86400}]},
             {"device_sn": "T8520P00NEP00004", "device_name": "Achterdeur", "device_model": "T8520", "device_type": 51,
@@ -285,14 +297,27 @@ async def main() -> None:
     p.add_argument("--code", action="store_true")
     p.add_argument("--v1", action="store_true")
     p.add_argument("--extern", help="the base URL the house uses for this fake (pictures are given under it)")
+    p.add_argument("--station-poort", type=int, default=0, help="DIR-2223: a P2P station behind Voordeur on this UDP port")
+    p.add_argument("--station-ip", help="the address the house reaches this Mac on (host.containers.internal)")
     a = p.parse_args()
     nep = Nep(a.captcha, a.code, a.v1)
+    if a.station_poort:
+        from eufy_station import FakeStation, test_video  # noqa: PLC0415
+
+        nep.station = FakeStation(test_video("h264", 60), level2="ecc", herhaal=True, fps=15, serial="T8214P10NEP00002", did="EUFYNEP-654321-FGHIJ")
+        await nep.station.open(host="127.0.0.1", poort=a.station_poort, een_socket=True)
+        nep.station_ip = a.station_ip
+        app_stand = nep.stand
+        app_stand["station"] = True
     nep.base = (a.extern or f"http://127.0.0.1:{a.poort}").rstrip("/")
     mcs = await asyncio.start_server(nep.mcs, "127.0.0.1", 0)  # a container reaches it through host.containers.internal
     nep.mcs_poort = mcs.sockets[0].getsockname()[1]
     app = web.Application(client_max_size=1024 * 1024)
     app.router.add_get("/_fake/mcs", lambda r: web.json_response({"poort": nep.mcs_poort}))
-    app.router.add_get("/_fake/stand", lambda r: web.json_response({**nep.stand, "mcs_open": len(nep.schrijvers)}))
+    app.router.add_get("/_fake/stand", lambda r: web.json_response({**nep.stand, "mcs_open": len(nep.schrijvers),
+                                                                    **({"p2p": {"start": getattr(nep.station, "starts", 0), "keepalives": nep.station.keepalives,
+                                                                                "stops": nep.station.stops, "commands": sorted(set(nep.station.commands)), "vseq": nep.station.vseq}}
+                                                                       if nep.station else {})}))
     app.router.add_post("/_fake/bel", nep.bel)
     app.router.add_post("/_fake/schop", nep.schop)
     app.router.add_route("*", "/{host}/{pad:.*}", nep.alles)
