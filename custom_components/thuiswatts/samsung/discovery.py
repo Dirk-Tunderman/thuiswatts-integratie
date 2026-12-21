@@ -12,10 +12,10 @@ dishwasher and more):
 
   2. Per IP, the way localthings works (DIR-2206). localthings never scans: the user types
      the IP. We instead try the IPs HA already knows (its own subnets, bounded), sweeping
-     the localthings UDP port range 49152-49160 (preferred 49154/49155) with a cheap
-     liveness probe first — a closed port replies ICMP-unreachable at once, so only a live
-     or firewalled port costs the short timeout — and hand the live ones to the manager,
-     which reads each over DTLS. This is what finds a machine that stays silent on
+     the localthings UDP port range 49152-49160 (preferred 49154/49155) with a DTLS
+     ClientHello: only a port that answers it is live (DIR-2207; silence used to count, so
+     at Joost 239 of 253 addresses were 'live'), and hand the live ones to the manager,
+     which reads every one of them over DTLS. This is what finds a machine that stays silent on
      multicast but answers on its own address.
 
 Nothing is written; this only asks who is there. What came back is counted (no address
@@ -33,7 +33,9 @@ import socket
 import struct
 from typing import Any
 
-from . import cbor, coap
+from OpenSSL import SSL
+
+from . import cbor, coap, dtls
 from .client import kind_from_types
 
 _LOGGER = logging.getLogger(__name__)
@@ -302,22 +304,28 @@ def _secure_port(eps: Any) -> int | None:
 
 
 class _Liveness(asyncio.DatagramProtocol):
-    """A connected UDP endpoint to one (host, port): an ICMP port-unreachable surfaces as
-    error_received, which marks the port closed. No reply and no error means possibly-live."""
+    """A connected UDP endpoint to one (host, port). A datagram back is the answer we wait for;
+    an ICMP port-unreachable surfaces as error_received and marks the port closed."""
 
     def __init__(self) -> None:
         self.closed = False
-        self.replied = False
+        self.answered = asyncio.Event()
 
     def datagram_received(self, data: bytes, addr: Any) -> None:
-        self.replied = True
+        self.answered.set()
 
     def error_received(self, exc: Exception) -> None:
         self.closed = True
+        self.answered.set()
 
 
-async def _port_alive(host: str, port: int, timeout: float) -> bool:
-    """True when the port does not refuse us within `timeout` (localthings' liveness gate)."""
+async def _port_alive(host: str, port: int, timeout: float, hello: list[bytes]) -> bool:
+    """True only when the port answers our ClientHello within `timeout` (DIR-2207).
+
+    Before, silence counted as live: an address where nobody lives, a phone that drops UDP and
+    a real appliance all stay silent to a plain CoAP datagram on a DTLS port, so at Joost 239 of
+    253 addresses were 'live' and only the first 16 of those were ever read. A DTLS server
+    answers a ClientHello at once, so an answer is proof and silence is not."""
     loop = asyncio.get_running_loop()
     try:
         transport, proto = await loop.create_datagram_endpoint(
@@ -327,11 +335,19 @@ async def _port_alive(host: str, port: int, timeout: float) -> bool:
         return False
     try:
         with suppress(OSError):
-            transport.sendto(_request())
-        await asyncio.sleep(timeout)
-        return not proto.closed  # a reply or simply no ICMP refusal counts as live
+            for datagram in hello:
+                transport.sendto(datagram)
+        with suppress(TimeoutError):
+            async with asyncio.timeout(timeout):
+                await proto.answered.wait()
+        return proto.answered.is_set() and not proto.closed
     finally:
         transport.close()
+
+
+def default_hello() -> list[bytes]:
+    """A ClientHello from a plain DTLS context, for a sweep without our identity (tests, tools)."""
+    return dtls.client_hello(SSL.Context(SSL.DTLS_METHOD))
 
 
 async def sweep(
@@ -341,13 +357,17 @@ async def sweep(
     timeout: float = LIVENESS_TIMEOUT,
     concurrency: int = SWEEP_CONCURRENCY,
     max_hosts: int = MAX_SWEEP_HOSTS,
+    hello: list[bytes] | None = None,
 ) -> list[tuple[str, int]]:
-    """Cheap UDP liveness over the localthings port range for each host HA knows.
+    """UDP liveness over the localthings port range for each host HA knows: a port is live only
+    when it answers a DTLS ClientHello (`hello`: the manager passes the one of our own identity,
+    so the appliance sees the same first flight as a real read).
 
-    Returns [(host, port)] that looked live, preferred ports first, at most one per host
+    Returns [(host, port)] that answered, preferred ports first, at most one per host
     (the first live port — a device binds one). Bounded by max_hosts and concurrency."""
     hosts = list(dict.fromkeys(hosts))[:max_hosts]
-    ordered = (*PREFERRED_PORTS, *(p for p in ports if p not in PREFERRED_PORTS))
+    hello = hello if hello is not None else default_hello()
+    ordered = (*(p for p in PREFERRED_PORTS if p in ports), *(p for p in ports if p not in PREFERRED_PORTS))
     sem = asyncio.Semaphore(concurrency)
     live: dict[str, int] = {}
 
@@ -357,7 +377,7 @@ async def sweep(
         async with sem:
             if host in live:
                 return
-            if await _port_alive(host, port, timeout):
+            if await _port_alive(host, port, timeout, hello):
                 live.setdefault(host, port)
 
     # Preferred ports across every host first, so a device on 49154/49155 is found fast.

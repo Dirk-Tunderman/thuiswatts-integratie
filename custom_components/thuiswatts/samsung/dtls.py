@@ -64,6 +64,29 @@ def pack(records: list[bytes], mtu: int = MTU) -> list[bytes]:
     return out
 
 
+def client_hello(context: SSL.Context) -> list[bytes]:
+    """The first flight of a handshake with this context (the ClientHello), as datagrams.
+
+    The per-IP sweep sends exactly this to a port (DIR-2207): a DTLS server answers it at once
+    (HelloVerifyRequest, ServerHello or an alert), so only a port that really answers counts as
+    live. Nothing more is sent; no session is kept."""
+    conn = SSL.Connection(context, None)
+    conn.set_connect_state()
+    conn.set_ciphertext_mtu(MTU)
+    with suppress(SSL.WantReadError):
+        conn.do_handshake()
+    data = b""
+    while True:
+        try:
+            chunk = conn.bio_read(65536)
+        except SSL.WantReadError:
+            break
+        if not chunk:
+            break
+        data += chunk
+    return pack(split_records(data))
+
+
 def alert_reason(err: Exception) -> str:
     """A short word for what OpenSSL said, for the report: what refused what."""
     text = str(err).lower()

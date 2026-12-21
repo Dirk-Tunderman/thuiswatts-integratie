@@ -232,15 +232,15 @@ class FakeWasher:
             conn.send(reply.encode())
             self._flush(conn, addr)
 
-    async def start(self, *, v6: bool = False, port: int = 0) -> int:
-        """Bind the DTLS server (IPv4 loopback, or every IPv6 address); return the port."""
+    async def start(self, *, v6: bool = False, port: int = 0, host: str = "127.0.0.1") -> int:
+        """Bind the DTLS server (IPv4 `host`, loopback by default, or every IPv6 address); return the port."""
         loop = asyncio.get_running_loop()
         if v6:
             sock = socket.socket(socket.AF_INET6, socket.SOCK_DGRAM)
             sock.bind(("::", port))
         else:
             sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-            sock.bind(("127.0.0.1", port))
+            sock.bind((host, port))
         self.port = sock.getsockname()[1]
         proto = _Server(self._on_datagram)
         self._transport, _ = await loop.create_datagram_endpoint(lambda: proto, sock=sock)

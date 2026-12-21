@@ -236,6 +236,98 @@ async def test_manager_per_ip() -> None:
     w.stop()
 
 
+class _Silent(asyncio.DatagramProtocol):
+    """A UDP port that takes every datagram and never answers: what a firewalled phone or an
+    address nobody uses looks like to a UDP probe (no reply, and no ICMP refusal)."""
+
+
+async def _silent_port() -> tuple[asyncio.DatagramTransport, int]:
+    loop = asyncio.get_running_loop()
+    transport, _ = await loop.create_datagram_endpoint(_Silent, local_addr=("127.0.0.1", 0))
+    return transport, transport.get_extra_info("sockname")[1]
+
+
+async def test_sweep_silent() -> None:
+    print("DIR-2207 (Joost 21-12: 239 of 253 addresses 'live'): only a port that answers is live")
+    transport, port = await _silent_port()
+    try:
+        live = await discovery.sweep(["127.0.0.1"], ports=(port,), timeout=0.6)
+        check("a silent address is not live", live == [], str(live))
+    finally:
+        transport.close()
+
+
+def _manager(cert: bytes, key: bytes, candidates: list[tuple[str, int]]):
+    """A SamsungManager without HA whose per-IP route returns exactly these candidates."""
+    from thuiswatts.samsung.manager import SamsungManager
+
+    mgr = SamsungManager.__new__(SamsungManager)  # bypass HA in __init__
+    mgr.hass = None
+    mgr._loaded = True
+    mgr._snapshot = {"gezocht": None, "machines": []}
+    mgr._addr = {}
+    mgr._lock = asyncio.Lock()
+    mgr._enabled = True
+    mgr.extra_ips = []
+    mgr._last_host_count = len(candidates)
+
+    class _Id:
+        def context(self):
+            return build_context(cert, key)
+
+    async def _no_adapters():
+        return None
+
+    async def _candidates():
+        return list(candidates)
+
+    mgr._identity = _Id()
+    mgr._adapters = _no_adapters  # type: ignore[assignment]
+    mgr._per_ip_candidates = _candidates  # type: ignore[assignment]
+    return mgr
+
+
+async def test_manager_reads_every_candidate() -> None:
+    print("DIR-2207: a machine behind 20 silent addresses is still read (no fixed first 16)")
+    from thuiswatts.samsung import manager as manager_mod
+
+    silent = [await _silent_port() for _ in range(20)]
+    w = FakeWasher(kind="wasmachine", model="WW90T554AAE", name="Wasmachine", power=True)
+    port = await w.start()
+    _, cert, key = generate_identity()
+    old_timeout = manager_mod.CONNECT_TIMEOUT
+    manager_mod.CONNECT_TIMEOUT = 1.5  # a silent candidate costs this; keeps the test short
+    try:
+        mgr = _manager(cert, key, [("127.0.0.1", p) for _, p in silent] + [("127.0.0.1", port)])
+        await mgr.async_refresh()
+        snap = mgr.report() or {}
+        found = [m for m in snap.get("machines", []) if m.get("s") == "gekoppeld"]
+        check("the washer at place 21 is read", any(m.get("k") == "wasmachine" for m in found), str(snap.get("machines", [])[-2:]))
+    finally:
+        manager_mod.CONNECT_TIMEOUT = old_timeout
+        w.stop()
+        for t, _ in silent:
+            t.close()
+
+
+async def test_manager_many_machines() -> None:
+    print("DIR-2207: every live appliance is read, also more than 16")
+    fakes = [FakeWasher(kind="koelkast", model=f"RF{i:02d}", name=f"Koelkast {i}", power=True) for i in range(20)]
+    for i, f in enumerate(fakes):
+        f.uuid = f"11111111-2222-3333-4444-{i:012d}"  # 20 different appliances, not one found 20 times
+    ports = [await f.start() for f in fakes]
+    _, cert, key = generate_identity()
+    try:
+        mgr = _manager(cert, key, [("127.0.0.1", p) for p in ports])
+        await mgr.async_refresh()
+        snap = mgr.report() or {}
+        read = [m for m in snap.get("machines", []) if m.get("s") == "gekoppeld"]
+        check("all 20 appliances read", len(read) == 20, f"{len(read)} gelezen")
+    finally:
+        for f in fakes:
+            f.stop()
+
+
 async def test_discovery() -> None:
     print("multicast discovery over loopback (best effort), now any appliance")
     w = FakeWasher(kind="airco", model="AR09")
@@ -293,6 +385,9 @@ async def main() -> None:
     await test_all_kinds()
     await test_per_ip()
     await test_manager_per_ip()
+    await test_sweep_silent()
+    await test_manager_reads_every_candidate()
+    await test_manager_many_machines()
     await test_discovery()
     test_parse()
     print(f"\n{PASS} ok, {FAIL} failed")

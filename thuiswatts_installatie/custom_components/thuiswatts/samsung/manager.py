@@ -26,7 +26,7 @@ from typing import Any
 
 from homeassistant.core import HomeAssistant
 
-from . import discovery
+from . import discovery, dtls
 from .certificate import Identity
 from .client import ACTIONS, SamsungClient, SamsungError
 
@@ -34,7 +34,8 @@ _LOGGER = logging.getLogger(__name__)
 
 REFRESH_SECONDS = 60  # between full reads of the appliances
 CONNECT_TIMEOUT = 20  # a whole read of one appliance
-MAX_MACHINES = 16
+MAX_MACHINES = 32  # appliances in one report (each one read; this only bounds the report)
+READ_CONCURRENCY = 8  # appliances read at the same time in one round
 MAX_SUBNET_HOSTS = 256  # a /24's worth per adapter; a wider subnet is clipped to this
 
 
@@ -97,11 +98,23 @@ class SamsungManager:
             except Exception as err:  # noqa: BLE001
                 _LOGGER.debug("Samsung per-IP sweep failed (%s)", type(err).__name__)
 
+            # Every candidate is read (DIR-2207: a fixed first 16 left Joost's machines unread),
+            # READ_CONCURRENCY at a time; since the sweep only passes ports that answered a
+            # ClientHello, these are real DTLS servers, so a round stays short.
+            sem = asyncio.Semaphore(READ_CONCURRENCY)
+
+            async def read(addr: tuple[str, int]) -> dict[str, Any]:
+                async with sem:
+                    return await self._read_one(*addr)
+
+            addrs = list(by_addr)
+            entries = await asyncio.gather(*(read(a) for a in addrs))
             machines: list[dict[str, Any]] = []
             self._addr = {}
             seen_di: set[str] = set()
-            for (host, port) in list(by_addr)[:MAX_MACHINES]:
-                entry = await self._read_one(host, port)
+            for (host, port), entry in zip(addrs, entries):
+                if len(machines) >= MAX_MACHINES:
+                    break
                 di = entry.get("di")
                 if di and di in seen_di:
                     continue  # the same appliance found by both routes
@@ -140,7 +153,9 @@ class SamsungManager:
         self._last_host_count = len(dict.fromkeys(hosts))
         if not hosts:
             return []
-        return await discovery.sweep(hosts, ports=self.probe_ports)
+        # our own ClientHello: the appliance sees the same first flight as a real read
+        hello = dtls.client_hello(self._identity.context())
+        return await discovery.sweep(hosts, ports=self.probe_ports, hello=hello)
 
     _last_host_count = 0
 
