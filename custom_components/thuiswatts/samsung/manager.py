@@ -89,6 +89,7 @@ class SamsungManager:
         self._snapshot: dict[str, Any] = {"gezocht": None, "machines": []}
         self._addr: dict[str, tuple[str, int]] = {}  # appliance id -> (host, port)
         self._lock = asyncio.Lock()
+        self._per_addr: dict[tuple[str, int], asyncio.Lock] = {}  # one session per appliance at a time
         self._enabled = True
         self._vendor: Callable[[str], str | None] | None = None  # HA's own OUI table, once loaded
         self.extra_ips: list[str] = []  # addresses to probe besides the subnets (tests, future)
@@ -254,9 +255,12 @@ class SamsungManager:
         showed. cipher = it took another cipher (read now); weigert_ook = it refused again,
         so it is our certificate or the device wants something we do not offer (PSK).
         """
-        entry = await self._try_read(host, port, pin_cipher=True)
-        if entry.pop("_alert", False) and entry.get("r") == "handshake_failure":
-            retry = await self._try_read(host, port, pin_cipher=False)
+        async with self._turn((host, port)):
+            entry = await self._try_read(host, port, pin_cipher=True)
+            retry = None
+            if entry.get("_alert") and entry.get("r") == "handshake_failure":
+                retry = await self._try_read(host, port, pin_cipher=False)
+        if entry.pop("_alert", False) and retry is not None:
             retry.pop("_alert", None)
             if retry.get("di"):
                 entry = {**retry, "pr": "cipher"}
@@ -285,14 +289,21 @@ class SamsungManager:
             raise SamsungError("geweigerd", f"action {action!r}")
         addr = self._addr.get(machine_id)
         if addr is None:
-            raise SamsungError("onbereikbaar", "machine not found")
+            raise SamsungError("niet_gevonden", "machine not found")
         client = SamsungClient(addr[0], addr[1], self._identity.context)
         try:
-            async with asyncio.timeout(CONNECT_TIMEOUT):
+            async with self._turn(addr), asyncio.timeout(CONNECT_TIMEOUT):
                 await client.connect()
                 return await client.control(action)
+        except (TimeoutError, OSError) as err:
+            raise SamsungError("geen_antwoord", type(err).__name__) from err
         finally:
             client.close()
+
+    def _turn(self, addr: tuple[str, int]) -> asyncio.Lock:
+        """The one-at-a-time lock of an appliance: a command never opens a second session
+        beside the round that is reading it."""
+        return self._per_addr.setdefault(addr, asyncio.Lock())
 
 
 def _wire(data: dict[str, Any], kind: str | None) -> dict[str, Any]:
@@ -315,6 +326,7 @@ def _wire(data: dict[str, Any], kind: str | None) -> dict[str, Any]:
         "af": data.get("afstand"),
         "w": data.get("watt"),
         "wh": data.get("wh"),
+        "br": data.get("bron"),
     }
 
 

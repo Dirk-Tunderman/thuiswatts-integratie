@@ -3,8 +3,10 @@
 Not production code. It stands up a DTLS server (pyOpenSSL) that REQUESTS a client
 certificate and does not verify it — exactly how the real appliances behave on the
 units localthings and SmartThings-Local tested — and answers CoAP/OCF over it at the
-REAL resource paths and property names from localthings' fixtures (DIR-2206):
-/oic/res, /oic/d, /operational/state/vs/0, /power/vs/0, /remotectrl/vs/0,
+REAL resource paths and property names from localthings' fixtures (DIR-2206), and in the
+real shape (DIR-2274): /oic/res lists no resource with appliance state, those are in the
+collection /device/0 and each on its own path:
+/oic/res, /oic/d, /device/0, /operational/state/vs/0, /power/vs/0, /remotectrl/vs/0,
 /energy/consumption/vs/0, /information/vs/0, plus run/pause/stop writes. It can be any
 appliance kind (washer, dryer, airco, fridge, oven, dishwasher). It also answers the OCF
 multicast discovery, advertising its own secure endpoint, so the integration finds it with
@@ -73,8 +75,10 @@ class FakeWasher:
 
     def __init__(self, kind: str = "wasmachine", *, model: str = "WW90T554AAE", name: str = "Wasmachine", remote: bool = True, power: bool = True, ciphers: str | None = None, tizen: bool = False, quiet: str | None = None,
                  cookie: bool = False, blocks: bool = False, separate: bool = False, stray: bool = False, reset: bool = False,
-                 ping: bool = False) -> None:
+                 ping: bool = False, d0: bool = True, refuse: bool = False) -> None:
         self.kind = kind
+        self.d0 = d0  # False: a model without the collection, only the single resources
+        self.refuse = refuse  # the appliance itself says no to a write (4.03)
         # DIR-2207: tizen = drop a datagram that holds more than one DTLS record, as TizenRT on the real
         # appliances does (SmartThings-Local, coap.split_dtls: "send each as its own UDP datagram or TizenRT
         # drops them"). quiet = "handdruk": silent after its first flight; "lezen": the handshake, then no CoAP answer.
@@ -142,19 +146,28 @@ class FakeWasher:
         return KIND_RT.get(self.kind, ("", False))[1]
 
     def _res_links(self) -> list[dict[str, Any]]:
+        """What a real appliance advertises: OCF's own housekeeping, never its state (DIR-2274)."""
         eps = [{"ep": f"coaps://127.0.0.1:{self.port}"}]
         links = [
             {"href": "/oic/d", "rt": ["oic.wk.d", self._dev_rt], "if": ["oic.if.r"], "eps": eps},
-            {"href": "/power/vs/0", "rt": ["x.com.samsung.da.power"], "if": ["oic.if.rw"], "eps": eps},
-            {"href": "/information/vs/0", "rt": ["x.com.samsung.da.information"], "if": ["oic.if.r"], "eps": eps},
-            {"href": "/energy/consumption/vs/0", "rt": ["x.com.samsung.da.energy.consumption"], "if": ["oic.if.r"], "eps": eps},
+            {"href": "/oic/p", "rt": ["oic.wk.p"], "if": ["oic.if.r"], "eps": eps},
+            {"href": "/oic/sec/doxm", "rt": ["oic.r.doxm"], "if": ["oic.if.baseline"], "eps": eps},
         ]
-        if self._is_cycle:
-            links.append({"href": "/operational/state/vs/0", "rt": ["x.com.samsung.da.operation.state"], "if": ["oic.if.rw"], "eps": eps})
-            links.append({"href": "/remotectrl/vs/0", "rt": ["x.com.samsung.da.remotecontrol"], "if": ["oic.if.r"], "eps": eps})
         if self.blocks:  # a real machine lists dozens of resources, so /oic/res does not fit one block
             links += [{"href": f"/fake/resource/{n}/vs/0", "rt": [f"x.com.samsung.da.fake{n}"], "if": ["oic.if.r"], "eps": eps} for n in range(30)]
         return links
+
+    def _resources(self) -> dict[str, dict[str, Any]]:
+        """Every resource with state, as /device/0 carries it."""
+        out = {
+            "/power/vs/0": {"x.com.samsung.da.power": "On" if self.power else "Off"},
+            "/information/vs/0": {"x.com.samsung.da.description": self.model, "x.com.samsung.da.modelNum": f"DA_WM_TP2_20_COMMON|20233741|{self.model}"},
+            "/energy/consumption/vs/0": {"x.com.samsung.da.instantaneousPower": self.inst_power, "x.com.samsung.da.instantaneousPowerUnit": "W", "x.com.samsung.da.cumulativePower": self.cum_power, "x.com.samsung.da.cumulativeUnit": "Wh"},
+        }
+        if self._is_cycle:
+            out["/operational/state/vs/0"] = self._operating()
+            out["/remotectrl/vs/0"] = {"x.com.samsung.da.remoteControlEnabled": "true" if self.remote_enabled else "false"}
+        return out
 
     def _operating(self) -> dict[str, Any]:
         return {
@@ -172,27 +185,23 @@ class FakeWasher:
             ans.payload = cbor.dumps([{"di": self.uuid, "links": self._res_links(), "rt": [self._dev_rt]}])
         elif path == "/oic/d":
             ans.payload = cbor.dumps({"di": self.uuid, "n": self.name, "dmno": self.model, "rt": ["oic.wk.d", self._dev_rt]})
-        elif path == "/power/vs/0":
-            ans.payload = cbor.dumps({"x.com.samsung.da.power": "On" if self.power else "Off"})
-        elif path == "/information/vs/0":
-            ans.payload = cbor.dumps({"x.com.samsung.da.description": self.model, "x.com.samsung.da.modelNum": f"DA_WM_TP2_20_COMMON|20233741|{self.model}"})
-        elif path == "/energy/consumption/vs/0":
-            ans.payload = cbor.dumps({"x.com.samsung.da.instantaneousPower": self.inst_power, "x.com.samsung.da.instantaneousPowerUnit": "W", "x.com.samsung.da.cumulativePower": self.cum_power, "x.com.samsung.da.cumulativeUnit": "Wh"})
-        elif path == "/operational/state/vs/0" and self._is_cycle:
-            if msg.code == coap.POST:
-                try:
-                    body = cbor.loads(msg.payload)
-                except cbor.CborError:
-                    body = None
-                want = body.get("x.com.samsung.da.state") if isinstance(body, dict) else None
-                if not self.remote_enabled and want != "Ready":
-                    return coap.Message(type=coap.ACK, code=coap.code(4, 3), mid=msg.mid, token=msg.token)  # 4.03 Forbidden
-                if want in ("Run", "Pause", "Ready"):
-                    self.set_state(want)
-                ans.code = coap.CHANGED
+        elif path == "/device/0" and self.d0:
+            head = {"rt": ["x.com.samsung.devcol", "oic.wk.col"]}
+            ans.payload = cbor.dumps([head, *({"href": h, "rep": r} for h, r in self._resources().items())])
+        elif path == "/operational/state/vs/0" and self._is_cycle and msg.code == coap.POST:
+            try:
+                body = cbor.loads(msg.payload)
+            except cbor.CborError:
+                body = None
+            want = body.get("x.com.samsung.da.state") if isinstance(body, dict) else None
+            if self.refuse or (not self.remote_enabled and want != "Ready"):
+                return coap.Message(type=coap.ACK, code=coap.code(4, 3), mid=msg.mid, token=msg.token)  # 4.03 Forbidden
+            if want in ("Run", "Pause", "Ready"):
+                self.set_state(want)
+            ans.code = coap.CHANGED
             ans.payload = cbor.dumps(self._operating())
-        elif path == "/remotectrl/vs/0" and self._is_cycle:
-            ans.payload = cbor.dumps({"x.com.samsung.da.remoteControlEnabled": "true" if self.remote_enabled else "false"})
+        elif path in self._resources():
+            ans.payload = cbor.dumps(self._resources()[path])
         else:
             return coap.Message(type=coap.ACK, code=coap.code(4, 4), mid=msg.mid, token=msg.token)  # 4.04
         return ans
