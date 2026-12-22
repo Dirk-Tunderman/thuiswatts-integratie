@@ -27,11 +27,13 @@ async def main() -> None:
     kind = sys.argv[2] if len(sys.argv) > 2 else "wasmachine"
     ciphers = sys.argv[3] if len(sys.argv) > 3 and sys.argv[3] != "-" else None  # DIR-2207: other ciphers than the appliances
     # DIR-2207: modes, comma separated: tizen (drop a datagram with more than one record, as TizenRT does),
-    # handdruk (silent after its first flight), lezen (the handshake, then no CoAP answer)
+    # handdruk (silent after its first flight), lezen (the handshake, then no CoAP answer);
+    # DIR-2207-2: cookie, blocks, separate, stray, reset, ping (see FakeWasher)
     modes = set(sys.argv[4].split(",")) if len(sys.argv) > 4 else set()
     quiet = "handdruk" if "handdruk" in modes else ("lezen" if "lezen" in modes else None)
     model, name = {"droger": ("DV90T", "Droger")}.get(kind, ("WW90T554AAE", "Wasmachine"))
-    w = FakeWasher(kind=kind, model=model, name=name, power=True, ciphers=ciphers, tizen="tizen" in modes, quiet=quiet)
+    w = FakeWasher(kind=kind, model=model, name=name, power=True, ciphers=ciphers, tizen="tizen" in modes, quiet=quiet,
+                   **{m: True for m in ("cookie", "blocks", "separate", "stray", "reset", "ping") if m in modes})
     w.uuid = f"11111111-2222-3333-4444-{port:012d}"  # one device id per fake, else the reader keeps one of them
     await w.start(host="0.0.0.0", port=port)
     print(f"fake washer on 0.0.0.0:{w.port}", flush=True)
