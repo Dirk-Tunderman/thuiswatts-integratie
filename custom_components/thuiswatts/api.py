@@ -35,10 +35,12 @@ from homeassistant.helpers.config_entry_oauth2_flow import OAuth2Session
 from homeassistant.helpers.event import async_call_later
 from homeassistant.helpers.icon import async_get_icons
 
+from .adres import AdresZoeker
 from .bediening import COMMAND_BEDIEN, TABLE_DOMAINS, bedien_refusal, confirmation, report_fields
 from .bijwerken import core_state, find_addon, startup_refusal, supervisor_state, update_and_start
 from .herstel import COMMAND_HERSTEL, herstel_van
 from .ontdekt import COMMAND_TOEVOEGEN, Ontdekker
+from .calex import COMMAND_CALEX, Calex
 from .lezen import enable_default_off
 from .machine import OPTIONS, PART_DOMAINS, is_control, machine_devices
 from .media import EXPECTED as MEDIA_EXPECTED, MEDIA_DOMAIN, MEDIA_WAIT, media_refusal, volume_level
@@ -295,12 +297,15 @@ def build_report(
     samsung: dict[str, Any] | None = None,
     ontdekt: list[dict[str, Any]] | None = None,
     eufy: dict[str, Any] | None = None,
+    adres: dict[str, Any] | None = None,
+    calex: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Build the report from the current states; called fresh for every poll.
 
     icons: from report_icons; each view-only item and each switched-off entity gets its icon.
     samsung: the local Samsung washers/dryers the manager found (DIR-2075), or None.
     ontdekt: the devices Home Assistant discovered (DIR-2090, ontdekt.py), or None.
+    adres: postcode and house number from the house's own location (DIR-2238, adres.py), or None; never a point.
     """
     entities = er.async_get(hass)
     devices = dr.async_get(hass)
@@ -521,6 +526,10 @@ def build_report(
         report["ontdekt"] = ontdekt
     if eufy is not None:
         report["eufy"] = eufy  # DIR-2207: state, devices and events, never a token or a password
+    if adres is not None:
+        report["adres"] = adres  # DIR-2238: only postcode and house number (or why none); the point stays in the house
+    if calex is not None:
+        report["calex"] = calex  # DIR-2094: the Tuya coupling and a member's step, never the User Code
     return report
 
 
@@ -631,9 +640,13 @@ class Connection:
         self.samsung = SamsungManager(hass)
         # Gevonden in je huis (DIR-2090): the devices HA discovered; a member's tap walks HA's own flow, backup first
         self.ontdekt = Ontdekker(hass, self._schedule_push)
+        # Calex koppelen (DIR-2094): HA's own Tuya flow with the Calex app, walked from our app; backup first
+        self.calex = Calex(hass, self._schedule_push, self.ontdekt._backup)  # noqa: SLF001 - the one backup of this house
         # Eufy (DIR-2207): log in from our app, the devices, a ring with its photo; show only (eufy/manager.py)
         self.eufy = EufyManager(hass, self._schedule_push, hass.data.get(f"{DOMAIN}_eufy_cloud"))
         self.eufy.set_uploader(self._upload_foto)
+        # The address for the waste calendar (DIR-2238): from HA's own location through PDOK, only postcode and number out
+        self.adres = AdresZoeker(hass, self._http)
         self.eufy.set_signaal(self._eufy_signaal)
         self.camera_geladen = False
         # Commands run beside the poll (DIR-2127), one at a time per device in the order they came: a slow or offline
@@ -656,6 +669,7 @@ class Connection:
         self.remote_enabled = enabled
         self.samsung.set_enabled(enabled)
         self.eufy.set_enabled(enabled)
+        self.adres.set_enabled(enabled)
         self.switch_ready.set()
 
     async def async_run(self) -> None:
@@ -671,6 +685,7 @@ class Connection:
         self.entry.async_on_unload(self.hass.bus.async_listen(er.EVENT_ENTITY_REGISTRY_UPDATED, self._on_entity_registry))
         self.entry.async_on_unload(self.ontdekt.listen())
         self.entry.async_on_unload(self.ontdekt.cancel)
+        self.entry.async_on_unload(self.calex.cancel)
         # Find and read the house's local Samsung laundry alongside the poll (cancelled on unload).
         self.entry.async_create_background_task(
             self.hass, self.samsung.async_run(), f"{DOMAIN} samsung {self.entry.entry_id}"
@@ -678,6 +693,7 @@ class Connection:
         self.entry.async_create_background_task(self.hass, self._hartslag(), f"{DOMAIN} hartslag {self.entry.entry_id}")
         self.entry.async_create_background_task(self.hass, self._supervisor_kijk(), f"{DOMAIN} supervisor {self.entry.entry_id}")
         self.entry.async_create_background_task(self.hass, self.eufy.async_run(), f"{DOMAIN} eufy {self.entry.entry_id}")
+        self.entry.async_create_background_task(self.hass, self.adres.async_run(), f"{DOMAIN} adres {self.entry.entry_id}")
 
         while True:
             if not self.remote_enabled:
@@ -870,7 +886,7 @@ class Connection:
         except Exception as err:  # noqa: BLE001 - the report goes without the discovered devices
             _LOGGER.debug("Thuiswatts could not list the discovered devices (%s)", type(err).__name__)
             ontdekt = None
-        body = build_report(self.hass, self.version, await report_icons(self.hass), self.samsung.report(), ontdekt, eufy=self.eufy.report())
+        body = build_report(self.hass, self.version, await report_icons(self.hass), self.samsung.report(), ontdekt, eufy=self.eufy.report(), adres=self.adres.report(), calex=self._calex_report())
         if direct:
             body["direct"] = True
         else:
@@ -961,6 +977,9 @@ class Connection:
             return
         if command.get("type") == COMMAND_TOEVOEGEN:
             await self._execute_toevoegen(command_id, command.get("flow"), command.get("actie"), command.get("code"))
+            return
+        if command.get("type") == COMMAND_CALEX:
+            await self._execute_calex(command_id, command.get("actie"), command.get("code"))
             return
         if service == SERVICE_UPDATE and entity_id is None:
             await self._execute_update(command_id)
@@ -1137,6 +1156,27 @@ class Connection:
             await self._report_done(command_id, None, None, refused=True)
             return
         self.ontdekt.start(flow_id, actie, code if isinstance(code, str) else None)
+        await self._report_done(command_id, "bezig", None, refused=False)
+
+    def _calex_report(self) -> dict[str, Any] | None:
+        try:
+            return self.calex.report()
+        except Exception as err:  # noqa: BLE001 - the report goes without the Calex part
+            _LOGGER.debug("Thuiswatts could not read the Calex state (%s)", type(err).__name__)
+            return None
+
+    async def _execute_calex(self, command_id: str, actie: Any, code: Any) -> None:
+        """A member's step to couple Calex through HA's own Tuya integration (DIR-2094): answered at once ("bezig"),
+        walked in the background, a backup first; the reports carry each step. Checked here again whatever the server
+        sent: never a second Tuya coupling beside one that is there (P10), only our own flow, a User Code of the right form."""
+        reason: str | None = "remote control is switched off" if not self.remote_enabled else None
+        if reason is None:
+            reason = self.calex.refusal(actie, code)
+        if reason is not None:
+            _LOGGER.warning("Refused Thuiswatts calex %s (%s): %s", command_id, actie, reason)
+            await self._report_done(command_id, None, None, refused=True)
+            return
+        self.calex.start(actie, code if isinstance(code, str) else None)
         await self._report_done(command_id, "bezig", None, refused=False)
 
     async def _execute_eufy(self, command_id: str, actie: Any, geheim: Any, apparaat: Any = None, sdp: Any = None,
