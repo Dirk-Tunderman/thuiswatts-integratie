@@ -54,6 +54,7 @@ from .const import (
     PATH_EUFY_LIVE,
     AANZETTEN_DISABLED_BY,
     AANZETTEN_DOMAINS,
+    BATTERY_MODE_UNIQUE_ID,
     COMMAND_AANZETTEN,
     COMMAND_SAMSUNG,
     SAMSUNG_ACTIONS,
@@ -543,15 +544,26 @@ def _plain(value: Any) -> str | None:
 # --- Commands ----------------------------------------------------------------
 
 
+def _is_battery_mode(entry: Any) -> bool:
+    """The strategy of the group of batteries on a HomeWizard meter (DIR-2256): one select, by its unique id."""
+    return (
+        entry.domain == "select"
+        and entry.platform == "homewizard"
+        and str(getattr(entry, "unique_id", "") or "").endswith(BATTERY_MODE_UNIQUE_ID)
+    )
+
+
 def aanzetten_refusal(entry: Any) -> str | None:
     """Why a switched-off entity may not be enabled (DIR-2078), or None.
 
     Only a sensor or binary sensor, only when Home Assistant itself or the user
-    switched it off, never one of ours.
+    switched it off, never one of ours. One control may too (DIR-2256): the
+    strategy of a HomeWizard battery, which HA switches off when the battery
+    came after the meter (homeassistant/components/homewizard/select.py).
     """
     if entry is None:
         return "entity does not exist"
-    if entry.domain not in AANZETTEN_DOMAINS or entry.domain in REFUSED_DOMAINS:
+    if not _is_battery_mode(entry) and (entry.domain not in AANZETTEN_DOMAINS or entry.domain in REFUSED_DOMAINS):
         return f"domain {entry.domain} cannot be enabled"
     if entry.platform == DOMAIN:
         return "our own entities are not enabled this way"
