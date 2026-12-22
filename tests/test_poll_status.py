@@ -69,7 +69,7 @@ def verbinding(statussen):
     c._http = NS(post=lambda *a, **k: (gezien.append(k), Resp(statussen.pop(0)))[1])
     c.server, c.version, c.hass = "http://server", "0.3.3", None
     # every manager `_poll_once` and `async_run` ask; a new one in api.py belongs here (eufy was missing since 0.4.0)
-    c.samsung, c.eufy, c.calex, c.adres = beheerder(), beheerder(), beheerder(), beheerder()
+    c.samsung, c.eufy, c.calex, c.adres, c.jeep = beheerder(), beheerder(), beheerder(), beheerder(), beheerder()
 
     async def niets():
         return []
