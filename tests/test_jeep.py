@@ -48,6 +48,24 @@ def test_teken() -> None:
           "SignedHeaders=host;x-amz-date, Signature=5fa00fa31553b73ebf1942676e86291e8372ff2a2260956d9b8aae1d763fbf31", h["Authorization"])
 
 
+def test_node_seals() -> None:
+    """The app's own sluit() with the Jeep label (app/src/home/eufy.js, WebCrypto in Node) seals; the house opens it."""
+    print("envelope across languages")
+    app = os.environ.get("THUISWATTS_APP")
+    if not app:
+        print("  --  skipped (set THUISWATTS_APP to the smart-home checkout)")
+        return
+    key = envelop.nieuwe_sleutel()
+    script = (f"Promise.all([import('{app}/app/src/home/eufy.js'), import('{app}/app/src/instellingen/jeep.js')]).then(async ([h, j]) => "
+              "{ console.log(JSON.stringify(await h.sluit(process.argv[1], {email:'w@x.nl', wachtwoord:'Geheim é ü 2250!'}, { info: j.INFO }))); })")
+    out = subprocess.run(["node", "-e", script, envelop.publiek(key)], capture_output=True, text=True, timeout=30, check=False)
+    try:
+        data = envelop.open_envelop(key, json.loads(out.stdout), info=INFO)
+        check("node-sealed Jeep login opens in the house", data.get("wachtwoord") == "Geheim é ü 2250!" and data.get("email") == "w@x.nl")
+    except Exception as err:  # noqa: BLE001
+        check("node-sealed Jeep login opens in the house", False, f"{type(err).__name__} {out.stderr[-300:]}")
+
+
 def test_lees() -> None:
     print("reading the answers")
     v = jeep_fake.AUTOS["vehicles"][0]
@@ -187,6 +205,7 @@ async def test_manager(base: str) -> None:
 
 async def main() -> None:
     test_teken()
+    test_node_seals()
     test_lees()
     for i, proef in enumerate((test_cloud, test_manager)):
         poort = 5970 + 2 * i + os.getpid() % 2
