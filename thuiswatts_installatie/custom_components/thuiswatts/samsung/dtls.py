@@ -9,8 +9,10 @@ confirmable retransmission and Block2 for long answers.
 from __future__ import annotations
 
 import asyncio
+from collections import deque
 from collections.abc import Callable
 from contextlib import suppress
+from dataclasses import dataclass
 import logging
 import random
 import re
@@ -29,6 +31,9 @@ MTU = 1200  # bytes of DTLS per datagram: fits any home network
 HANDSHAKE_TIMEOUT = 35.0
 ACK_TIMEOUT = 2.0  # CoAP's first retransmission
 MAX_RETRANSMIT = 3
+SEPARATE_TIMEOUT = 20.0  # after an empty ACK the answer comes as a message of its own (RFC 7252 5.2.2)
+MAX_BODY = 256_000  # one resource, all blocks together
+COAP_LOG = 12  # the last messages a failed read reports (DIR-2207-2)
 RECORD_HEADER = 13
 
 
@@ -98,15 +103,26 @@ def last_message(data: bytes) -> str | None:
     return name
 
 
+def _connection(context: SSL.Context) -> SSL.Connection:
+    """An OpenSSL client that keeps its records under MTU.
+
+    Without OP_NO_QUERY_MTU OpenSSL ignores the MTU we set: it asks the memory BIO, which knows
+    none, and falls back to records of 256 bytes (SmartThings-Local, _new_dtls_connection; ours
+    sent the certificate in nine datagrams). The option needs an MTU, so the two stay together."""
+    context.set_options(SSL.OP_NO_QUERY_MTU)
+    conn = SSL.Connection(context, None)
+    conn.set_connect_state()
+    conn.set_ciphertext_mtu(MTU)
+    return conn
+
+
 def client_hello(context: SSL.Context) -> list[bytes]:
     """The first flight of a handshake with this context (the ClientHello), as datagrams.
 
     The per-IP sweep sends exactly this to a port (DIR-2207): a DTLS server answers it at once
     (HelloVerifyRequest, ServerHello or an alert), so only a port that really answers counts as
     live. Nothing more is sent; no session is kept."""
-    conn = SSL.Connection(context, None)
-    conn.set_connect_state()
-    conn.set_ciphertext_mtu(MTU)
+    conn = _connection(context)
     with suppress(SSL.WantReadError):
         conn.do_handshake()
     data = b""
@@ -165,6 +181,26 @@ def alert_reason(err: Exception) -> str:
     return "tls_error"
 
 
+@dataclass
+class _Exchange:
+    """One request that waits for its answer."""
+
+    mid: int
+    future: asyncio.Future
+    acked: asyncio.Event  # an empty ACK came: the device has the request, the answer follows
+    offset: int = 0  # the byte offset of the block we asked for
+
+    def fits(self, msg: coap.Message) -> bool:
+        """False for a repeat of an earlier block: every block of a transfer has the same token."""
+        if msg.klass != 2:
+            return True
+        block = msg.option_int(coap.BLOCK2)
+        if block is None:
+            return self.offset == 0
+        num, _more, size = coap.read_block(block)
+        return num * size == self.offset
+
+
 class _Udp(asyncio.DatagramProtocol):
     def __init__(self, on_data: Callable[[bytes], None], on_lost: Callable[[], None]) -> None:
         self.on_data = on_data
@@ -190,14 +226,12 @@ class DtlsSession:
     def __init__(self, host: str, port: int, context: SSL.Context) -> None:
         self.host = host
         self.port = port
-        self._ssl = SSL.Connection(context, None)
-        self._ssl.set_connect_state()
-        self._ssl.set_ciphertext_mtu(MTU)
+        self._ssl = _connection(context)
         self._udp: _Udp | None = None
         self._ready = asyncio.Event()
         self._failed: DtlsError | None = None
         self._timer: asyncio.TimerHandle | None = None
-        self._waiting: dict[bytes, asyncio.Future] = {}
+        self._waiting: dict[bytes, _Exchange] = {}
         self._mid = random.randint(0, 0xFFFF)
         self._closed = False
         self.peer_certificate: Any = None
@@ -208,15 +242,20 @@ class DtlsSession:
         self.datagrams_out = 0
         self._started: float | None = None
         self.handshake_s: float | None = None
+        # DIR-2207-2: what the device said in CoAP, and whether it was an answer to us
+        self.coap_in: deque[dict[str, Any]] = deque(maxlen=COAP_LOG)
+        self.coap_count = 0
 
     def trace(self) -> dict[str, Any]:
         """How far this session came (DIR-2207): the device's last message, OpenSSL's state,
-        the datagrams each way and the handshake time when it finished. Never an address."""
+        the datagrams each way, the handshake time when it finished, and the CoAP messages
+        the device sent (cn: how many, co: the last ones). Never an address."""
         state = None
         with suppress(Exception):
             raw = self._ssl.get_state_string()
             state = _NOT_SAFE.sub("", raw.decode("ascii", "replace") if isinstance(raw, bytes) else str(raw)).strip()[:40] or None
-        return {"lb": self.last_from_device, "ts": state, "pi": self.datagrams_in, "pu": self.datagrams_out, "hd": self.handshake_s}
+        return {"lb": self.last_from_device, "ts": state, "pi": self.datagrams_in, "pu": self.datagrams_out, "hd": self.handshake_s,
+                "cn": self.coap_count, "co": list(self.coap_in)}
 
     # --- the socket and OpenSSL ---
     async def connect(self, timeout: float | None = None) -> None:
@@ -319,9 +358,9 @@ class DtlsSession:
         if self._closed:
             return
         self._closed = True
-        for future in self._waiting.values():
-            if not future.done():
-                future.set_exception(DtlsError("closed", "session lost"))
+        for exchange in self._waiting.values():
+            if not exchange.future.done():
+                exchange.future.set_exception(DtlsError("closed", "session lost"))
         self._waiting.clear()
 
     def close(self) -> None:
@@ -341,19 +380,41 @@ class DtlsSession:
 
     # --- CoAP ---
     def _on_coap(self, data: bytes) -> None:
+        self.coap_count += 1
         try:
             msg = coap.decode(data)
         except coap.CoapError:
+            self.coap_in.append({"t": "?", "l": len(data)})
             return
-        if msg.type == coap.CON:  # a separate response or a notification: acknowledge it
-            self._send(coap.Message(type=coap.ACK, code=0, mid=msg.mid))
+        if msg.code == 0:  # an empty message has no token: it belongs to a request by its message id
+            exchange = next((e for e in self._waiting.values() if e.mid == msg.mid), None) if msg.type in (coap.ACK, coap.RST) else None
+        else:
+            exchange = self._waiting.get(msg.token)
+        self._note(msg, exchange is not None, len(data))
+        if msg.type == coap.CON:
+            # an answer or a notification: acknowledge it; an empty CON is a ping, answered with a reset (RFC 7252 4.3)
+            self._send(coap.Message(type=coap.RST if msg.code == 0 else coap.ACK, code=0, mid=msg.mid))
         if msg.code == 0:
-            return  # an empty ACK: the answer comes separately
-        future = self._waiting.get(msg.token)
-        if future is not None and not future.done():
-            future.set_result(msg)
+            if exchange is not None and msg.type == coap.ACK:
+                exchange.acked.set()  # the answer comes separately
+            elif exchange is not None and not exchange.future.done():
+                exchange.future.set_exception(DtlsError("reset", "the device reset the request"))
+            return
+        if exchange is not None:
+            if not exchange.future.done() and exchange.fits(msg):
+                exchange.future.set_result(msg)
         elif self.on_notify is not None and msg.option(coap.OBSERVE) is not None:
             self.on_notify(msg)
+
+    def _note(self, msg: coap.Message, ours: bool, length: int) -> None:
+        """Keep what kind of message this was, for the report (DIR-2207-2): its type, code, whether it
+        belongs to our request, its length and its block. Never its content."""
+        note: dict[str, Any] = {"t": ("CON", "NON", "ACK", "RST")[msg.type], "c": msg.code_text, "k": ours, "l": length}
+        block = msg.option_int(coap.BLOCK2)
+        if block is not None:
+            num, more, size = coap.read_block(block)
+            note["b"] = [num, int(more), size]
+        self.coap_in.append(note)
 
     def _send(self, msg: coap.Message) -> None:
         if self._closed:
@@ -365,49 +426,73 @@ class DtlsSession:
         self._mid = (self._mid + 1) & 0xFFFF
         return self._mid
 
-    async def request(self, msg: coap.Message, timeout: float = ACK_TIMEOUT) -> coap.Message:
-        """Send a confirmable request and wait for its answer (piggybacked or separate)."""
+    async def request(self, msg: coap.Message, timeout: float = ACK_TIMEOUT, *, offset: int = 0) -> coap.Message:
+        """Send a confirmable request and wait for its answer: in the ACK, or as a message of its own.
+
+        Without a sign of life the same message goes again; after an empty ACK the device has it, so
+        we only wait. `offset` is where the asked block begins (get)."""
         msg.type = coap.CON
         msg.token = msg.token or coap.new_token()
-        future: asyncio.Future = asyncio.get_running_loop().create_future()
-        self._waiting[msg.token] = future
+        msg.mid = self.next_mid()
+        exchange = _Exchange(msg.mid, asyncio.get_running_loop().create_future(), asyncio.Event(), offset)
+        self._waiting[msg.token] = exchange
+        acked = asyncio.ensure_future(exchange.acked.wait())
         try:
             wait = timeout
             for _attempt in range(MAX_RETRANSMIT + 1):
-                msg.mid = self.next_mid() if _attempt == 0 else msg.mid
                 self._send(msg)
-                try:
-                    async with asyncio.timeout(wait):
-                        return await asyncio.shield(future)
-                except TimeoutError:
-                    wait *= 2
+                await asyncio.wait({exchange.future, acked}, timeout=wait, return_when=asyncio.FIRST_COMPLETED)
+                if acked.done() and not exchange.future.done():
+                    await asyncio.wait({exchange.future}, timeout=SEPARATE_TIMEOUT)
+                    if not exchange.future.done():
+                        raise DtlsError("timeout", f"{msg.path} acknowledged, no answer")
+                if exchange.future.done():
+                    return exchange.future.result()
+                wait *= 2
             raise DtlsError("timeout", f"no answer to {msg.path}")
         finally:
-            self._waiting.pop(msg.token, None)
+            acked.cancel()
+            if self._waiting.get(msg.token) is exchange:
+                del self._waiting[msg.token]
+            if exchange.future.done() and not exchange.future.cancelled():
+                exchange.future.exception()  # seen, also when the caller was cancelled
 
     async def get(self, path: str, queries: tuple[str, ...] = (), options: list[tuple[int, Any]] | None = None) -> coap.Message:
-        """GET a resource; long answers are fetched block by block (Block2)."""
+        """GET a resource as CBOR; long answers are fetched block by block (Block2).
+
+        Every block goes under one token (DIR-2207-2). Samsung's firmware keeps the transfer by its
+        token: "a transfer that opens at NUM>0 under a token the server has not seen gets no reply at
+        all" (SmartThings-Local, dtls_session.py). We used a new token per block, so /oic/res stopped
+        after its first block. A device may answer in smaller blocks than 1024 bytes; we follow its size."""
+        token = coap.new_token()
         body = b""
-        num = 0
+        size = 1024
         first: coap.Message | None = None
         while True:
-            msg = coap.Message(code=coap.GET)
+            msg = coap.Message(code=coap.GET, token=token)
             for part in path.strip("/").split("/"):
                 if part:
                     msg.add(coap.URI_PATH, part)
             for query in queries:
                 msg.add(coap.URI_QUERY, query)
+            msg.add(coap.ACCEPT, coap.CBOR)
             for number, value in options or []:
                 msg.add(number, value)
-            if num:
-                msg.add(coap.BLOCK2, coap.block2(num, False, 6))
-            answer = await self.request(msg)
+            if body:
+                msg.add(coap.BLOCK2, coap.block2(len(body) // size, False, size.bit_length() - 5))
+            answer = await self.request(msg, offset=len(body))
+            if first is not None and answer.klass != 2:
+                raise DtlsError("blok", f"{path}: {answer.code_text} halfway")
             first = first or answer
             body += answer.payload
             block = answer.option_int(coap.BLOCK2)
-            if block is None or not coap.read_block(block)[1] or len(body) > 256_000:
+            if block is None:
                 break
-            num = coap.read_block(block)[0] + 1
+            _num, more, size = coap.read_block(block)
+            if not more:
+                break
+            if size > 1024 or len(answer.payload) != size or len(body) > MAX_BODY:
+                raise DtlsError("blok", f"{path}: block of {len(answer.payload)} bytes, {len(body)} in total")
         first.payload = body
         return first
 
@@ -416,6 +501,7 @@ class DtlsSession:
         for part in path.strip("/").split("/"):
             if part:
                 msg.add(coap.URI_PATH, part)
+        msg.add(coap.ACCEPT, coap.CBOR)
         for number, value in options or []:
             msg.add(number, value)
         return await self.request(msg)

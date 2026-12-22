@@ -71,13 +71,32 @@ DTLS1_2 = 0xFEFD  # DTLS1_2_VERSION; pyOpenSSL has no name for it
 class FakeWasher:
     """A Samsung appliance on 127.0.0.1:<port>, DTLS + CoAP/OCF, real resource names."""
 
-    def __init__(self, kind: str = "wasmachine", *, model: str = "WW90T554AAE", name: str = "Wasmachine", remote: bool = True, power: bool = True, ciphers: str | None = None, tizen: bool = False, quiet: str | None = None) -> None:
+    def __init__(self, kind: str = "wasmachine", *, model: str = "WW90T554AAE", name: str = "Wasmachine", remote: bool = True, power: bool = True, ciphers: str | None = None, tizen: bool = False, quiet: str | None = None,
+                 cookie: bool = False, blocks: bool = False, separate: bool = False, stray: bool = False, reset: bool = False,
+                 ping: bool = False) -> None:
         self.kind = kind
         # DIR-2207: tizen = drop a datagram that holds more than one DTLS record, as TizenRT on the real
         # appliances does (SmartThings-Local, coap.split_dtls: "send each as its own UDP datagram or TizenRT
         # drops them"). quiet = "handdruk": silent after its first flight; "lezen": the handshake, then no CoAP answer.
         self.tizen = tizen
         self.quiet = quiet
+        # DIR-2207-2, how the appliances answer after the handshake (SmartThings-Local, dtls_session.py, read 22-12-2026):
+        # cookie = a HelloVerifyRequest first; blocks = a long answer goes in blocks of 1024 bytes and a later block is only
+        # served under the token that opened the transfer ("a transfer that opens at NUM>0 under a token the server has not
+        # seen gets no reply at all"); separate = an empty ACK first, then the answer as its own CON, sent twice (a repeat
+        # the client must recognise). stray and reset are for the report only: one CON with a token that is not ours and
+        # then silence, or a reset on every request. ping = an empty CON before each answer.
+        self.cookie = cookie
+        self.blocks = blocks
+        self.separate = separate
+        self.stray = stray
+        self.reset = reset
+        self.seen: list[coap.Message] = []  # every request, for the tests
+        self.ping = ping
+        self.pongs = 0  # resets the client sent back for our ping
+        self._open: set[tuple[bytes, str]] = set()  # (token, path) of the transfers that began at block 0
+        self._answered: set[tuple[Any, int]] = set()  # (peer, message id): a repeated request is not answered twice
+        self._mid = 0x7000
         self.dropped = 0
         self._silent: set[Any] = set()
         self.ciphers = ciphers  # DIR-2207: a device that offers other ciphers than the real appliances (None = OpenSSL's)
@@ -105,6 +124,10 @@ class FakeWasher:
         ctx.set_max_proto_version(DTLS1_2)  # the real appliances speak DTLS 1.2 only; else a 1.3 OpenSSL ignores cipher lists
         if self.ciphers:
             ctx.set_cipher_list(self.ciphers.encode())
+        if self.cookie:
+            ctx.set_options(SSL.OP_COOKIE_EXCHANGE)
+            ctx.set_cookie_generate_callback(lambda _conn: b"fake-cookie")
+            ctx.set_cookie_verify_callback(lambda _conn, cookie: cookie == b"fake-cookie")
         ctx.use_certificate(crypto.load_certificate(crypto.FILETYPE_PEM, self._cert))
         ctx.use_privatekey(crypto.load_privatekey(crypto.FILETYPE_PEM, self._key))
         return ctx
@@ -129,6 +152,8 @@ class FakeWasher:
         if self._is_cycle:
             links.append({"href": "/operational/state/vs/0", "rt": ["x.com.samsung.da.operation.state"], "if": ["oic.if.rw"], "eps": eps})
             links.append({"href": "/remotectrl/vs/0", "rt": ["x.com.samsung.da.remotecontrol"], "if": ["oic.if.r"], "eps": eps})
+        if self.blocks:  # a real machine lists dozens of resources, so /oic/res does not fit one block
+            links += [{"href": f"/fake/resource/{n}/vs/0", "rt": [f"x.com.samsung.da.fake{n}"], "if": ["oic.if.r"], "eps": eps} for n in range(30)]
         return links
 
     def _operating(self) -> dict[str, Any]:
@@ -195,6 +220,41 @@ class FakeWasher:
     def finish(self) -> None:
         self.state, self.progress, self.remaining, self.pct = "Ready", "Finish", "00:00:00", "100"
 
+    def _replies(self, msg: coap.Message, peer: Any) -> list[coap.Message]:
+        """What goes back for one message, in order (DIR-2207-2)."""
+        if msg.type == coap.RST:
+            self.pongs += 1
+            return []
+        if msg.type != coap.CON or msg.code == 0:
+            return []  # the client's ACK
+        self.seen.append(msg)
+        if self.reset:
+            return [coap.Message(type=coap.RST, code=0, mid=msg.mid)]
+        if (peer, msg.mid) in self._answered:
+            return []
+        self._answered.add((peer, msg.mid))
+        if self.stray:
+            first = len(self.seen) == 1
+            return [coap.Message(type=coap.CON, code=coap.CONTENT, mid=0x7001, token=b"zz", payload=b"x" * 40)] if first else []
+        ans = self._handle_coap(msg)
+        if self.blocks and msg.code == coap.GET:
+            num, _more, size = coap.read_block(msg.option_int(coap.BLOCK2) or 6)
+            if num == 0:
+                self._open.add((msg.token, msg.path))
+            elif (msg.token, msg.path) not in self._open:
+                return []
+            whole = ans.payload
+            if len(whole) > size:
+                ans.payload = whole[num * size : (num + 1) * size]
+                ans.add(coap.BLOCK2, coap.block2(num, (num + 1) * size < len(whole), size.bit_length() - 5))
+        self._mid += 1
+        ping = [coap.Message(type=coap.CON, code=0, mid=self._mid)] if self.ping else []
+        if not self.separate:
+            return [*ping, ans]
+        self._mid += 1
+        ans.type, ans.mid = coap.CON, self._mid
+        return [*ping, coap.Message(type=coap.ACK, code=0, mid=msg.mid), ans, ans]
+
     # --- DTLS/UDP plumbing ---
     def _conn_for(self, addr: Any) -> SSL.Connection:
         conn = self._peers.get(addr)
@@ -251,9 +311,9 @@ class FakeWasher:
                 msg = coap.decode(plain)
             except coap.CoapError:
                 continue
-            reply = self._handle_coap(msg)
-            conn.send(reply.encode())
-            self._flush(conn, addr)
+            for reply in self._replies(msg, addr):
+                conn.send(reply.encode())
+                self._flush(conn, addr)
 
     async def start(self, *, v6: bool = False, port: int = 0, host: str = "127.0.0.1") -> int:
         """Bind the DTLS server (IPv4 `host`, loopback by default, or every IPv6 address); return the port."""

@@ -1,6 +1,7 @@
 """The Samsung local route, headless: codecs, the certificate identity, the client against a
 fake appliance of every kind, the per-IP route (localthings' way), and multicast discovery.
-Run with the HA venv python.
+Run with the HA venv python. With names it runs only those tests (test_samsung.py test_blocks
+test_separate), so the slow ones can run next to each other; --list prints the names.
 
 Proves the REAL protocol (DTLS + CoAP + OCF) and the REAL resource names, not a mock. A real
 Samsung machine still has to confirm the units accept our certificate (Joost's install)."""
@@ -576,7 +577,112 @@ async def test_trace_read() -> None:
         w.stop()
 
 
+async def _read_as(**modes) -> tuple[dict, FakeWasher]:
+    """One machine that answers in this way, read through the manager; its report line and the fake."""
+    from thuiswatts.samsung import manager
+
+    old, manager.CONNECT_TIMEOUT = manager.CONNECT_TIMEOUT, 4.0
+    w = FakeWasher(kind="wasmachine", model="WW90T554AAE", name="Wasmachine", power=True, tizen=True, cookie=True, **modes)
+    port = await w.start()
+    _, cert, key = generate_identity()
+    mgr = _manager(cert, key, [("127.0.0.1", port)])
+    try:
+        await mgr.async_refresh()
+        return (mgr.report()["machines"] or [{}])[0], w
+    finally:
+        manager.CONNECT_TIMEOUT = old
+        w.stop()
+
+
+def _is_read(e: dict) -> bool:
+    return e.get("s") == "gekoppeld" and e.get("k") == "wasmachine" and e.get("aan") is True
+
+
+async def test_blocks() -> None:
+    print("DIR-2207-2: a long /oic/res in blocks, each block only under the token that opened it (Joost: timeout on /oic/res)")
+    e, w = await _read_as(blocks=True)
+    check("read", _is_read(e), str(e))
+    res = [m for m in w.seen if m.path == "/oic/res"]
+    check("more than one block, one token", len(res) > 2 and len({m.token for m in res}) == 1, str([(m.token.hex(), m.option_int(coap.BLOCK2)) for m in res]))
+    check("another resource has another token", len({m.token for m in w.seen}) == len({m.path for m in w.seen}), str(len({m.token for m in w.seen})))
+
+
+async def test_separate() -> None:
+    print("DIR-2207-2: an empty ACK, then the answer as its own CON, sent twice")
+    e, w = await _read_as(separate=True)
+    check("read", _is_read(e), str(e))
+    e, w = await _read_as(separate=True, blocks=True)
+    check("read in blocks too: a repeated block is not taken for the next one", _is_read(e), str(e))
+    check("no request sent twice after an ACK", len({m.mid for m in w.seen}) == len(w.seen), str(len(w.seen)))
+
+
+async def test_late_separate() -> None:
+    print("DIR-2207-2: after an empty ACK we wait, and do not send the request again")
+    from thuiswatts.samsung import dtls
+
+    session = dtls.DtlsSession("127.0.0.1", 1, build_context(*generate_identity()[1:]))
+    sent: list[coap.Message] = []
+    session._send = sent.append  # type: ignore[method-assign]
+    task = asyncio.ensure_future(session.request(coap.Message(code=coap.GET).add(coap.URI_PATH, "x"), timeout=0.1))
+    await asyncio.sleep(0.02)
+    session._on_coap(coap.Message(type=coap.ACK, code=0, mid=sent[0].mid).encode())
+    await asyncio.sleep(0.5)
+    check("sent once", len(sent) == 1, str(len(sent)))
+    session._on_coap(coap.Message(type=coap.CON, code=coap.CONTENT, mid=9, token=sent[0].token, payload=b"ja").encode())
+    answer = await asyncio.wait_for(task, 1)
+    check("the late answer is ours, and acknowledged", answer.payload == b"ja" and sent[-1].type == coap.ACK and sent[-1].mid == 9, str(sent[-1]))
+
+
+async def test_ping() -> None:
+    print("DIR-2207-2: a CoAP ping from the device gets a reset, and the answer after it is read")
+    e, w = await _read_as(ping=True)
+    check("read", _is_read(e), str(e))
+    check("every ping answered", w.pongs >= len(w.seen) - 1 > 0, f"{w.pongs} of {len(w.seen)}")
+
+
+async def test_accept_and_mtu() -> None:
+    print("DIR-2207-2: every request asks for CBOR (Accept 60), and our records use the MTU")
+    from thuiswatts.samsung import dtls
+
+    sizes: list[int] = []
+    flush = dtls.pack
+    dtls.pack = lambda records: [sizes.append(len(r)) or r for r in flush(records)]
+    try:
+        _e, w = await _read_as()
+    finally:
+        dtls.pack = flush
+    check("Accept 60 on every request", bool(w.seen) and all(m.option_int(coap.ACCEPT) == 60 for m in w.seen), str([m.options for m in w.seen][:2]))
+    check("records larger than 256 bytes, none over the MTU", 256 < max(sizes) <= dtls.MTU, str(max(sizes)))
+
+
+async def test_coap_report() -> None:
+    print("DIR-2207-2: a failed read says what the device sent: type, code, ours or not, length")
+    e, _w = await _read_as(stray=True)
+    check("a message with another token", e.get("cn") == 1 and e.get("co") == [{"t": "CON", "c": "2.05", "k": False, "l": 47}], str(e))
+    check("no address and no content", "127.0.0.1" not in str(e) and "xxx" not in str(e), str(e))
+    e, _w = await _read_as(reset=True)
+    check("a reset is a reason of its own, at once", e.get("r") == "reset" and e.get("co") == [{"t": "RST", "c": "0.00", "k": True, "l": 4}], str(e))
+
+
 async def main() -> None:
+    names = sys.argv[1:]
+    if names:
+        known = {n: f for n, f in globals().items() if n.startswith("test_")}
+        if names == ["--list"]:
+            print("\n".join(known))
+            return
+        for name in names:
+            result = known[name]()
+            if asyncio.iscoroutine(result):
+                await result
+        print(f"\n{PASS} ok, {FAIL} failed")
+        sys.exit(1 if FAIL else 0)
+    await test_blocks()
+    await test_separate()
+    await test_late_separate()
+    await test_ping()
+    await test_accept_and_mtu()
+    await test_coap_report()
     test_codecs()
     test_classic_profile()
     await test_tizen_one_record()

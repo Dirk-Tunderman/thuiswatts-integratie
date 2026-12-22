@@ -49,6 +49,8 @@ MAX_UITGEZET = 300  # switched-off entities per report
 COMMAND_AANZETTEN = "aanzetten"
 AANZETTEN_DOMAINS = frozenset({"sensor", "binary_sensor"})
 AANZETTEN_DISABLED_BY = frozenset({"integration", "user"})
+# DIR-2256: the one control a member may switch on: the strategy of a HomeWizard battery
+BATTERY_MODE_UNIQUE_ID = "_battery_group_mode"
 MAX_ANDER = 500  # view-only items per report
 SERVICE_TIMEOUT = 10  # seconds for one light service call
 STATE_WAIT = 3  # seconds to wait for the light to reach the expected state

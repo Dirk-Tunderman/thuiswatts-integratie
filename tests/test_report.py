@@ -145,6 +145,23 @@ assert api.aanzetten_refusal(ENTS["lock.slot_uit"])
 assert api.aanzetten_refusal(ENTS["light.lamp"])
 assert api.aanzetten_refusal(ENTS["switch.thuiswatts_remote_control"])
 assert api.aanzetten_refusal(ENTS["update.core"])
+
+# DIR-2256: the strategy of a HomeWizard battery is the one control a member may switch on
+def keuze(platform="homewizard", unique_id="HWE-P1_abc_battery_group_mode", disabled="integration", entity_id="select.p1_meter_laadstrategie"):
+    e = ent(entity_id, platform, "d_p1", EntityCategory.CONFIG, disabled=disabled)
+    e.unique_id = unique_id
+    return e
+
+
+assert api.aanzetten_refusal(keuze()) is None
+assert api.aanzetten_refusal(keuze(disabled="user")) is None
+assert api.aanzetten_refusal(keuze(disabled=None))                          # it is on already
+assert api.aanzetten_refusal(keuze(disabled="config_entry"))
+assert api.aanzetten_refusal(keuze(platform="roborock"))                    # another brand
+assert api.aanzetten_refusal(keuze(unique_id="HWE-P1_abc_something"))       # another choice of HomeWizard
+assert api.aanzetten_refusal(keuze(unique_id=None))
+assert api.aanzetten_refusal(keuze(entity_id="switch.p1_meter_cloud"))      # never a switch
+assert api.aanzetten_refusal(ent("select.zonder_uid", "homewizard", disabled="integration"))
 import json  # noqa: E402
 json.dumps(report)  # enums must be plain strings
 

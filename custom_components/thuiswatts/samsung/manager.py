@@ -324,7 +324,8 @@ _STEP_SAFE = re.compile(r"[^\w/.-]")
 def _trace(client: SamsungClient) -> dict[str, Any]:
     """Where a failed read stopped (DIR-2207), in short report fields: st (handdruk or the CoAP
     path), lb (the device's last DTLS message), ts (OpenSSL's state), pi/pu (datagrams in/out),
-    hd (handshake seconds, only when it finished). Never an address."""
+    hd (handshake seconds, only when it finished), cn/co (how many CoAP messages the device sent,
+    and the last ones: t type, c code, k an answer to our request, l length, b block). Never an address."""
     t = client.trace()
     if not t:
         return {}
@@ -337,6 +338,8 @@ def _trace(client: SamsungClient) -> dict[str, Any]:
     }
     if isinstance(t.get("hd"), (int, float)):
         out["hd"] = t["hd"]
+    if t.get("cn"):
+        out["cn"], out["co"] = t["cn"], t["co"]
     return out
 
 
