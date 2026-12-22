@@ -86,3 +86,9 @@ PATH_EUFY_LIVE = "/api/assistent/ha/eufy/live"  # DIR-2223: the WebRTC answer an
 EUFY_FOTO_TIMEOUT = 20  # seconds per part
 # TEST ONLY: `thuiswatts: eufy_cloud: http://127.0.0.1:5998` points Eufy at the fake cloud (tests/eufy_fake.py)
 CONF_EUFY_CLOUD = "eufy_cloud"
+
+# Jeep (DIR-2250): the car of this house, read only, kept in this house (jeep/manager.py). The command type "jeep" knows
+# only inloggen (the login sealed for the house), uitloggen and verversen; nothing is ever sent to a car.
+COMMAND_JEEP = "jeep"
+# TEST ONLY: `thuiswatts: jeep_cloud: http://127.0.0.1:5997` points Jeep at the fake cloud (tests/jeep_fake.py)
+CONF_JEEP_CLOUD = "jeep_cloud"

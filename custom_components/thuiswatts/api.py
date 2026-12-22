@@ -46,9 +46,11 @@ from .machine import OPTIONS, PART_DOMAINS, is_control, machine_devices
 from .media import EXPECTED as MEDIA_EXPECTED, MEDIA_DOMAIN, MEDIA_WAIT, media_refusal, volume_level
 from .samsung.manager import SamsungManager
 from .eufy.manager import ACTIES as EUFY_ACTIES, EufyManager
+from .jeep.manager import ACTIES as JEEP_ACTIES, JeepManager
 from .samsung.client import SamsungError
 from .const import (
     COMMAND_EUFY,
+    COMMAND_JEEP,
     EUFY_FOTO_TIMEOUT,
     PATH_EUFY_FOTO,
     PATH_EUFY_LIVE,
@@ -297,6 +299,7 @@ def build_report(
     samsung: dict[str, Any] | None = None,
     ontdekt: list[dict[str, Any]] | None = None,
     eufy: dict[str, Any] | None = None,
+    jeep: dict[str, Any] | None = None,
     adres: dict[str, Any] | None = None,
     calex: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
@@ -526,6 +529,8 @@ def build_report(
         report["ontdekt"] = ontdekt
     if eufy is not None:
         report["eufy"] = eufy  # DIR-2207: state, devices and events, never a token or a password
+    if jeep is not None:
+        report["jeep"] = jeep  # DIR-2250: the car's state, held in memory by our server only; never a VIN or a login
     if adres is not None:
         report["adres"] = adres  # DIR-2238: only postcode and house number (or why none); the point stays in the house
     if calex is not None:
@@ -645,6 +650,8 @@ class Connection:
         # Eufy (DIR-2207): log in from our app, the devices, a ring with its photo; show only (eufy/manager.py)
         self.eufy = EufyManager(hass, self._schedule_push, hass.data.get(f"{DOMAIN}_eufy_cloud"))
         self.eufy.set_uploader(self._upload_foto)
+        # Jeep (DIR-2250): the login and the car stay in this house; read only (jeep/manager.py)
+        self.jeep = JeepManager(hass, self._schedule_push, hass.data.get(f"{DOMAIN}_jeep_cloud"))
         # The address for the waste calendar (DIR-2238): from HA's own location through PDOK, only postcode and number out
         self.adres = AdresZoeker(hass, self._http)
         self.eufy.set_signaal(self._eufy_signaal)
@@ -669,6 +676,7 @@ class Connection:
         self.remote_enabled = enabled
         self.samsung.set_enabled(enabled)
         self.eufy.set_enabled(enabled)
+        self.jeep.set_enabled(enabled)
         self.adres.set_enabled(enabled)
         self.switch_ready.set()
 
@@ -693,6 +701,7 @@ class Connection:
         self.entry.async_create_background_task(self.hass, self._hartslag(), f"{DOMAIN} hartslag {self.entry.entry_id}")
         self.entry.async_create_background_task(self.hass, self._supervisor_kijk(), f"{DOMAIN} supervisor {self.entry.entry_id}")
         self.entry.async_create_background_task(self.hass, self.eufy.async_run(), f"{DOMAIN} eufy {self.entry.entry_id}")
+        self.entry.async_create_background_task(self.hass, self.jeep.async_run(), f"{DOMAIN} jeep {self.entry.entry_id}")
         self.entry.async_create_background_task(self.hass, self.adres.async_run(), f"{DOMAIN} adres {self.entry.entry_id}")
 
         while True:
@@ -886,7 +895,7 @@ class Connection:
         except Exception as err:  # noqa: BLE001 - the report goes without the discovered devices
             _LOGGER.debug("Thuiswatts could not list the discovered devices (%s)", type(err).__name__)
             ontdekt = None
-        body = build_report(self.hass, self.version, await report_icons(self.hass), self.samsung.report(), ontdekt, eufy=self.eufy.report(), adres=self.adres.report(), calex=self._calex_report())
+        body = build_report(self.hass, self.version, await report_icons(self.hass), self.samsung.report(), ontdekt, eufy=self.eufy.report(), jeep=self.jeep.report(), adres=self.adres.report(), calex=self._calex_report())
         if direct:
             body["direct"] = True
         else:
@@ -971,6 +980,9 @@ class Connection:
         if command.get("type") == COMMAND_EUFY:
             await self._execute_eufy(command_id, command.get("actie"), command.get("geheim"), command.get("apparaat"),
                                      command.get("sdp"), command.get("sessie"))
+            return
+        if command.get("type") == COMMAND_JEEP:
+            await self._execute_jeep(command_id, command.get("actie"), command.get("geheim"))
             return
         if command.get("type") == COMMAND_HERSTEL:
             await self._execute_herstel(command_id, command.get("actie"))
@@ -1195,6 +1207,19 @@ class Connection:
             _LOGGER.warning("Refused Thuiswatts eufy %s (%s): %s", command_id, actie if actie in EUFY_ACTIES else "?", reason)
             await self._report_done(command_id, None, None, refused=True)
             return
+        await self._report_done(command_id, "bezig", None, refused=False)
+
+    async def _execute_jeep(self, command_id: str, actie: Any, geheim: Any) -> None:
+        """A member's Jeep step (DIR-2250): log in (sealed in the app for this house), log out, or read again.
+        Answered at once ("bezig"); the reports carry the outcome. Never a command to a car."""
+        reason: str | None = "remote control is switched off" if not self.remote_enabled and actie != "uitloggen" else None
+        if reason is None:
+            reason = self.jeep.refusal(actie, geheim)
+        if reason is not None:
+            _LOGGER.warning("Refused Thuiswatts jeep %s (%s): %s", command_id, actie if actie in JEEP_ACTIES else "?", reason)
+            await self._report_done(command_id, None, None, refused=True)
+            return
+        self.jeep.start(actie, geheim)
         await self._report_done(command_id, "bezig", None, refused=False)
 
     async def _eufy_signaal(self, bericht: dict[str, Any]) -> None:

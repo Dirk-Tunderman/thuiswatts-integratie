@@ -64,11 +64,11 @@ def publiek(key: ec.EllipticCurvePrivateKey) -> str:
     return b64(key.public_key().public_bytes(serialization.Encoding.X962, serialization.PublicFormat.UncompressedPoint))
 
 
-def _aes_sleutel(gedeeld: bytes) -> bytes:
-    return HKDF(algorithm=hashes.SHA256(), length=32, salt=None, info=INFO).derive(gedeeld)
+def _aes_sleutel(gedeeld: bytes, info: bytes = INFO) -> bytes:
+    return HKDF(algorithm=hashes.SHA256(), length=32, salt=None, info=info).derive(gedeeld)
 
 
-def open_envelop(key: ec.EllipticCurvePrivateKey, envelop: Any, nu: float | None = None) -> dict[str, Any]:
+def open_envelop(key: ec.EllipticCurvePrivateKey, envelop: Any, nu: float | None = None, info: bytes = INFO) -> dict[str, Any]:
     """Open {epk, iv, ct}; returns the JSON object inside. Raises EnvelopFout on anything wrong."""
     if not isinstance(envelop, dict):
         raise EnvelopFout("no envelope")
@@ -80,7 +80,7 @@ def open_envelop(key: ec.EllipticCurvePrivateKey, envelop: Any, nu: float | None
     try:
         theirs = ec.EllipticCurvePublicKey.from_encoded_point(ec.SECP384R1(), epk)
         gedeeld = key.exchange(ec.ECDH(), theirs)
-        plain = AESGCM(_aes_sleutel(gedeeld)).decrypt(iv, ct, INFO)
+        plain = AESGCM(_aes_sleutel(gedeeld, info)).decrypt(iv, ct, info)
         data = json.loads(plain.decode("utf-8"))
     except EnvelopFout:
         raise
@@ -95,7 +95,7 @@ def open_envelop(key: ec.EllipticCurvePrivateKey, envelop: Any, nu: float | None
     return data
 
 
-def sluit_envelop(publiek_b64: str, data: dict[str, Any]) -> dict[str, str]:
+def sluit_envelop(publiek_b64: str, data: dict[str, Any], info: bytes = INFO) -> dict[str, str]:
     """What the app does, in Python: only for the tests and the fake route."""
     import os  # noqa: PLC0415
 
@@ -103,6 +103,6 @@ def sluit_envelop(publiek_b64: str, data: dict[str, Any]) -> dict[str, str]:
     eigen = ec.generate_private_key(ec.SECP384R1())
     gedeeld = eigen.exchange(ec.ECDH(), house)
     iv = os.urandom(12)
-    ct = AESGCM(_aes_sleutel(gedeeld)).encrypt(iv, json.dumps(data).encode("utf-8"), INFO)
+    ct = AESGCM(_aes_sleutel(gedeeld, info)).encrypt(iv, json.dumps(data).encode("utf-8"), info)
     epk = eigen.public_key().public_bytes(serialization.Encoding.X962, serialization.PublicFormat.UncompressedPoint)
     return {"epk": b64(epk), "iv": b64(iv), "ct": b64(ct)}
