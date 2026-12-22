@@ -3,10 +3,17 @@
 Our own code (P8), built from what localthings (MIT) and SmartThings-Local (MIT) describe;
 no foreign code runs. HA-free so it can be tested on its own.
 
+Where the state lives (DIR-2274): /oic/res lists the OCF housekeeping only, not one resource
+with appliance state; those are all in the collection /device/0, which is not advertised and
+has to be asked for by name (SmartThings-Local docs/appliance-resources.md, "The two
+enumeration surfaces are disjoint", measured on a dryer and an oven; localthings polls the
+same collection; read 22-12-2026). Without that collection each resource is asked on its own.
+
 What it does, and only this (DIR-2206: every Samsung household appliance, not just laundry,
 and never a command):
   - open a DTLS session with our client certificate (certificate.build_context);
   - read the resource list /oic/res and the device /oic/d (name, model, device type);
+  - read the collection /device/0 (every resource with its current value);
   - read a small set of resources every appliance type shares, with the REAL property
     names from localthings' fixtures (operating state, power, remote control, energy);
   - return one compact dict the app shows. It writes nothing.
@@ -71,6 +78,9 @@ KIND_BY_TYPE: tuple[tuple[str, str], ...] = (
 
 # Appliances whose cycle (state/phase/remaining) is worth showing; others only report power.
 CYCLE_KINDS = frozenset({"wasmachine", "droger", "vaatwasser", "oven", "magnetron", "fornuis"})
+
+# The collection with every resource that carries state: [{href, rep}] (DIR-2274).
+BATCH_HREF = "/device/0"
 
 # Generic resources we read when present, with their real property names.
 OP_HREF = "/operational/state/vs/0"
@@ -229,6 +239,8 @@ class SamsungClient:
         self._context_factory = context_factory
         self._session: DtlsSession | None = None
         self._hrefs: set[str] = set()
+        self._batch: dict[str, dict[str, Any]] = {}  # href -> properties, from /device/0
+        self.batch_note: str | None = None  # how /device/0 answered: a count, or why not
         self.device_type: str | None = None  # Dutch kind or None
         self._last: DtlsSession | None = None  # DIR-2207: kept after a failure, for trace()
         self.step: str | None = None
@@ -277,10 +289,29 @@ class SamsungClient:
         except cbor.CborError as err:
             raise SamsungError("payload", str(err)[:80]) from err
 
+    async def read_batch(self) -> None:
+        """GET /device/0 into href -> properties. A model without it leaves this empty."""
+        try:
+            payload = await self._get(BATCH_HREF)
+        except SamsungError as err:
+            self.batch_note = err.detail.rsplit(" ", 1)[-1] if err.reason == "refused" else err.reason
+            return
+        out: dict[str, dict[str, Any]] = {}
+        for item in payload if isinstance(payload, list) else []:
+            if not isinstance(item, dict):
+                continue
+            href, rep = item.get("href"), item.get("rep")
+            # a rep that only repeats its href is "not fetched yet", so ask that one directly
+            if isinstance(href, str) and isinstance(rep, dict) and set(rep) != {"href"}:
+                out[href] = rep
+        self._batch = out
+        self.batch_note = str(len(out))
+
     async def _try(self, href: str) -> dict[str, Any] | None:
-        """GET a resource that may be absent on this model; None on any refusal."""
-        if href not in self._hrefs:
-            return None
+        """One resource that may be absent on this model: from /device/0, else asked on its
+        own (never gated on /oic/res, which lists none of these). None when it is not there."""
+        if href in self._batch:
+            return self._batch[href]
         try:
             return _rep(await self._get(href))
         except SamsungError:
@@ -316,6 +347,7 @@ class SamsungClient:
         if not self._hrefs:
             await self.discover_resources()
         info = await self.device_info()
+        await self.read_batch()
         out: dict[str, Any] = {"status": "gekoppeld", "kind": self.device_type, **info}
 
         out["aan"] = await self._power()
@@ -337,8 +369,9 @@ class SamsungClient:
             out["watt"] = None if str(inst).strip() in ("-500", "", "None") else _num(inst)
             out["wh"] = _num(energy.get(P_CUMPOWER))
 
-        if self.device_type in CYCLE_KINDS or OP_HREF in self._hrefs:
+        if self.device_type in CYCLE_KINDS or OP_HREF in self._batch:
             out.update(await self._cycle())
+        out["bron"] = f"d0 {self.batch_note} res {len(self._hrefs)}"
         return out
 
     async def _power(self) -> bool | None:
@@ -385,15 +418,14 @@ class SamsungClient:
 
     async def control(self, action: str) -> dict[str, Any]:
         """Write Run / Pause / Ready to the operating-state resource (DIR-2075). Only these three.
-        Not used by DIR-2206 (read-only). Refuses when Smart Control is known off."""
+        Refuses when Smart Control is known off. `reason` of the error says why, in the words
+        the server turns into a sentence for the resident (DIR-2274)."""
         if action not in ACTIONS:
             raise SamsungError("geweigerd", f"action {action!r} not allowed")
-        if not self._hrefs:
-            await self.discover_resources()
-        if OP_HREF not in self._hrefs:
-            raise SamsungError("onbereikbaar", "no operating resource")
-        if (await self._remote()) is False and action != "stop":
-            raise SamsungError("geweigerd", "smart control off")
+        if await self._try(OP_HREF) is None:
+            raise SamsungError("geen_stand", "no operating resource")
+        if action != "stop" and (await self._remote()) is False:
+            raise SamsungError("smart_control_uit", "smart control off")
         body = cbor.dumps({P_STATE: ACTIONS[action]})
         if self._session is None or self._session.closed:
             raise SamsungError("closed", "no session")
@@ -402,5 +434,5 @@ class SamsungClient:
         except DtlsError as err:
             raise SamsungError(err.reason, err.detail) from err
         if answer.klass != 2:
-            raise SamsungError("geweigerd", f"{answer.code_text}")
+            raise SamsungError("machine_weigert", f"{answer.code_text}")
         return await self._cycle()

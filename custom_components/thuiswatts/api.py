@@ -1249,16 +1249,16 @@ class Connection:
         Control as the second. A refusal or no answer is reported as refused.
         """
         if not self.remote_enabled:
-            reason = "remote control is switched off"
+            reason, why = "remote control is switched off", "bediening_uit"
         elif not isinstance(machine, str) or not machine:
-            reason = "no machine id"
+            reason, why = "no machine id", "niet_gevonden"
         elif actie not in SAMSUNG_ACTIONS:
-            reason = f"action {actie!r} not allowed"
+            reason, why = f"action {actie!r} not allowed", "geweigerd"
         else:
-            reason = None
+            reason = why = None
         if reason is not None:
             _LOGGER.warning("Refused Thuiswatts samsung %s (%s): %s", command_id, machine, reason)
-            await self._report_done(command_id, None, None, refused=True)
+            await self._report_done(command_id, None, None, refused=True, extra={"reden": why})
             return
         try:
             state = await self.samsung.control(machine, actie)
@@ -1266,10 +1266,11 @@ class Connection:
             await self._report_done(command_id, staat, None, refused=False)
         except SamsungError as err:
             _LOGGER.warning("Thuiswatts samsung %s for %s refused: %s", command_id, machine, err.reason)
-            await self._report_done(command_id, None, None, refused=True)
+            why = "geen_antwoord" if err.reason in ("timeout", "closed") else err.reason[:30]
+            await self._report_done(command_id, None, None, refused=True, extra={"reden": why})
         except Exception as err:  # noqa: BLE001 - any failure is reported as refused
             _LOGGER.warning("Thuiswatts samsung %s for %s failed: %s", command_id, machine, type(err).__name__)
-            await self._report_done(command_id, None, None, refused=True)
+            await self._report_done(command_id, None, None, refused=True, extra={"reden": "fout"})
 
     async def _execute_machine(
         self, command_id: str, entity_id: str, domain: str, option: Any

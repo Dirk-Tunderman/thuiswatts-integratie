@@ -105,43 +105,90 @@ async def test_laundry() -> None:
     await w.start()
 
     data = await _with(make_client(w), lambda c: c.read())
-    check("status gekoppeld", data["status"] == "gekoppeld", str(data))
-    check("kind wasmachine", data["kind"] == "wasmachine", str(data.get("kind")))
-    check("model over DTLS", data["model"] == "WW90T554AAE", str(data.get("model")))
+    check("status gekoppeld", data.get("status") == "gekoppeld", str(data))
+    check("kind wasmachine", data.get("kind") == "wasmachine", str(data.get("kind")))
+    check("model over DTLS", data.get("model") == "WW90T554AAE", str(data.get("model")))
     check("board family (mn) like HA's SmartThings model", data.get("mn") == "DA_WM_TP2_20_COMMON", str(data.get("mn")))
-    check("naam read", data["naam"] == "Wasmachine")
-    check("power on", data["aan"] is True, str(data.get("aan")))
-    check("idle: not running", data["draait"] is False, str(data))
-    check("remaining 0 when idle", data["resterend_min"] == 0, str(data.get("resterend_min")))
-    check("smart control on", data["afstand"] is True)
+    check("naam read", data.get("naam") == "Wasmachine")
+    check("power on", data.get("aan") is True, str(data.get("aan")))
+    check("idle: not running", data.get("draait") is False, str(data))
+    check("remaining 0 when idle", data.get("resterend_min") == 0, str(data.get("resterend_min")))
+    check("smart control on", data.get("afstand") is True)
 
     w.set_running("01:30:00")
     data = await _with(make_client(w), lambda c: c.read())
-    check("running after start", data["draait"] is True, str(data))
-    check("remaining ~90 min", data["resterend_min"] == 90, str(data["resterend_min"]))
-    check("fase is a job phase", data["fase"] == "Wash", str(data["fase"]))
+    check("running after start", data.get("draait") is True, str(data))
+    check("remaining ~90 min", data.get("resterend_min") == 90, str(data.get("resterend_min")))
+    check("fase is a job phase", data.get("fase") == "Wash", str(data.get("fase")))
 
     w.finish()
     data = await _with(make_client(w), lambda c: c.read())
-    check("finish -> klaar", data["klaar"] is True, str(data))
+    check("finish -> klaar", data.get("klaar") is True, str(data))
 
     # control (DIR-2075, not DIR-2206 scope) still works against the fake.
     out = await _with(make_client(w), lambda c: c.control("pauze"))
     check("control pauze -> machine paused", w.state == "Pause", w.state)
-    check("control read-back gepauzeerd", out["gepauzeerd"] is True, str(out))
+    check("control read-back gepauzeerd", out.get("gepauzeerd") is True, str(out))
 
     # Smart Control off: control refuses, reading still works.
     w.set_state("Ready")
     w.remote_enabled = False
     data = await _with(make_client(w), lambda c: c.read())
-    check("read works with smart control off", data["status"] == "gekoppeld")
-    check("afstand reported off", data["afstand"] is False)
+    check("read works with smart control off", data.get("status") == "gekoppeld")
+    check("afstand reported off", data.get("afstand") is False)
     refused = False
     try:
         await _with(make_client(w), lambda c: c.control("start"))
     except SamsungError as err:
-        refused = err.reason == "geweigerd"
+        refused = err.reason == "smart_control_uit"
     check("control refused when smart control off", refused)
+    w.stop()
+
+
+async def _reason(w: FakeWasher, action: str) -> str | None:
+    try:
+        await _with(make_client(w), lambda c: c.control(action))
+    except SamsungError as err:
+        return err.reason
+    return None
+
+
+async def test_state_only_in_device0() -> None:
+    """DIR-2274: /oic/res lists nothing with state (the real shape); it is read from /device/0."""
+    print("state lives in /device/0, not in /oic/res")
+    w = FakeWasher(kind="droger", model="DV90T5240", name="Droger")
+    await w.start()
+    check("fake advertises no state resource", not any("operational" in l["href"] for l in w._res_links()))
+    data = await _with(make_client(w), lambda c: c.read())
+    check("state read: aan, afstand, fase", data.get("aan") is True and data.get("afstand") is True and data.get("fase") == "None", str(data))
+    check("the report says how it read", str(data.get("bron", "")).startswith("d0 5 res "), str(data.get("bron")))
+    out = await _with(make_client(w), lambda c: c.control("start"))
+    check("start reaches the machine", w.state == "Run" and out["draait"] is True, f"{w.state} {out}")
+    w.stop()
+
+
+async def test_without_device0() -> None:
+    """A model without the collection: each resource is asked on its own path."""
+    print("no /device/0: the single resources")
+    w = FakeWasher(kind="wasmachine", model="WW90T554AAE", name="Wasmachine", d0=False)
+    await w.start()
+    data = await _with(make_client(w), lambda c: c.read())
+    check("read without /device/0", data.get("aan") is True and data.get("afstand") is True and data.get("model") == "WW90T554AAE", str(data))
+    check("the report says /device/0 is missing", str(data.get("bron", "")).startswith("d0 4.04"), str(data.get("bron")))
+    check("start works without /device/0", await _reason(w, "start") is None and w.state == "Run", w.state)
+    w.stop()
+
+
+async def test_refusal_reasons() -> None:
+    """DIR-2274: a refusal says why, in a word the server turns into a sentence."""
+    print("refusal reasons")
+    w = FakeWasher(kind="wasmachine", model="WW90T554AAE", name="Wasmachine", refuse=True)
+    await w.start()
+    check("the appliance says no", await _reason(w, "start") == "machine_weigert")
+    w.stop()
+    w = FakeWasher(kind="koelkast", model="RF", name="Koelkast")
+    await w.start()
+    check("no operating state at all", await _reason(w, "start") == "geen_stand")
     w.stop()
 
 
@@ -203,6 +250,7 @@ async def test_manager_per_ip() -> None:
     _, cert, key = generate_identity()
 
     mgr = SamsungManager.__new__(SamsungManager)  # bypass HA in __init__
+    mgr._per_addr = {}
     mgr.hass = None
     mgr._loaded = True
     mgr._snapshot = {"gezocht": None, "machines": []}
@@ -265,6 +313,7 @@ def _manager(cert: bytes, key: bytes, candidates: list[tuple[str, int]]):
     from thuiswatts.samsung.manager import SamsungManager
 
     mgr = SamsungManager.__new__(SamsungManager)  # bypass HA in __init__
+    mgr._per_addr = {}
     mgr.hass = None
     mgr._loaded = True
     mgr._snapshot = {"gezocht": None, "machines": []}
@@ -691,6 +740,9 @@ async def main() -> None:
     test_certificate()
     test_kind_map()
     await test_laundry()
+    await test_state_only_in_device0()
+    await test_without_device0()
+    await test_refusal_reasons()
     await test_all_kinds()
     await test_per_ip()
     await test_manager_per_ip()
