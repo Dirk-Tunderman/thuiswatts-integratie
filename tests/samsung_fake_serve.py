@@ -32,8 +32,10 @@ async def main() -> None:
     modes = set(sys.argv[4].split(",")) if len(sys.argv) > 4 else set()
     quiet = "handdruk" if "handdruk" in modes else ("lezen" if "lezen" in modes else None)
     model, name = {"droger": ("DV90T", "Droger")}.get(kind, ("WW90T554AAE", "Wasmachine"))
+    # DIR-2284: refuse (the appliance says no to a write), remoteuit (Smart Control off)
     w = FakeWasher(kind=kind, model=model, name=name, power=True, ciphers=ciphers, tizen="tizen" in modes, quiet=quiet,
-                   **{m: True for m in ("cookie", "blocks", "separate", "stray", "reset", "ping") if m in modes})
+                   remote="remoteuit" not in modes,
+                   **{m: True for m in ("cookie", "blocks", "separate", "stray", "reset", "ping", "refuse") if m in modes})
     w.uuid = f"11111111-2222-3333-4444-{port:012d}"  # one device id per fake, else the reader keeps one of them
     await w.start(host="0.0.0.0", port=port)
     print(f"fake washer on 0.0.0.0:{w.port}", flush=True)
