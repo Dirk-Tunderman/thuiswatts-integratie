@@ -43,6 +43,7 @@ from .ontdekt import COMMAND_TOEVOEGEN, Ontdekker
 from .calex import COMMAND_CALEX, Calex
 from .lezen import enable_default_off
 from .machine import OPTIONS, PART_DOMAINS, is_control, machine_devices
+from .radio import COMMAND_RADIO, radio_data, radio_refusal
 from .media import EXPECTED as MEDIA_EXPECTED, MEDIA_DOMAIN, MEDIA_WAIT, media_refusal, volume_level
 from .samsung.manager import SamsungManager
 from .eufy.manager import ACTIES as EUFY_ACTIES, EufyManager
@@ -899,6 +900,7 @@ class Connection:
             _LOGGER.debug("Thuiswatts could not list the discovered devices (%s)", type(err).__name__)
             ontdekt = None
         body = build_report(self.hass, self.version, await report_icons(self.hass), self.samsung.report(), ontdekt, eufy=self.eufy.report(), adres=self.adres.report(), calex=self._calex_report())
+        body["radio"] = True  # DIR-2248: this version can put a radio station on a speaker (radio.py)
         if direct:
             body["direct"] = True
         else:
@@ -973,6 +975,9 @@ class Connection:
         option = command.get("optie")
         if command.get("type") == COMMAND_BEDIEN:
             await self._execute_bedien(command_id, entity_id, service, command.get("data", {}))
+            return
+        if command.get("type") == COMMAND_RADIO:
+            await self._execute_radio(command_id, entity_id, command.get("url"), command.get("naam"))
             return
         if command.get("type") == COMMAND_AANZETTEN:
             await self._execute_aanzetten(command_id, entity_id)
@@ -1373,6 +1378,35 @@ class Connection:
             refused=failed,
             ba=report_fields(state)["ba"] if state else None,
         )
+
+    async def _execute_radio(self, command_id: str, entity_id: Any, url: Any, name: Any) -> None:
+        """A radio station on a speaker, at a member's tap (DIR-2248); checked again here (radio.py)."""
+        if not self.remote_enabled:
+            reason: str | None = "remote control is switched off"
+        else:
+            try:
+                reason = radio_refusal(self.hass, entity_id, url, name)
+            except Exception:  # noqa: BLE001 - what cannot be checked is refused; the loop never dies on it
+                _LOGGER.exception("Thuiswatts could not check command %s", command_id)
+                reason = "could not be checked"
+        if reason is not None:
+            _LOGGER.warning("Refused Thuiswatts radio %s for %s: %s", command_id, entity_id, reason)
+            await self._report_done(command_id, None, None, refused=True)
+            return
+        failed = False
+        self._getikt[entity_id] = time.monotonic() + TIK_RECENT
+        try:
+            async with asyncio.timeout(SERVICE_TIMEOUT):
+                await self.hass.services.async_call(
+                    MEDIA_DOMAIN, "play_media", radio_data(self.hass, entity_id, url, name), blocking=True
+                )
+        except Exception as err:  # noqa: BLE001 - any failure is reported as refused
+            _LOGGER.warning("Thuiswatts radio %s for %s failed: %s", command_id, entity_id, err)
+            failed = True
+        # the speaker needs a moment to fetch the stream: the state only when it already plays, else the report brings it
+        state = self.hass.states.get(entity_id)
+        shown = state is not None and (failed or state.state in ("playing", "buffering"))
+        await self._report_done(command_id, state.state if shown else None, None, refused=failed)
 
     async def _report_done(
         self,
