@@ -46,10 +46,20 @@ class Resp:
         return {"opdrachten": []}
 
 
+async def _niets():
+    return None
+
+
+def beheerder():
+    """A quiet stand-in for one of the managers beside the poll (samsung, eufy, calex, adres): nothing to report."""
+    return NS(report=lambda: None, async_run=_niets, cancel=lambda: None)
+
+
 def verbinding(statussen):
     c = object.__new__(api.Connection)
     c._goed()
     c._adem = False
+    c._supervisor = c._bijwerken = c._herstel = None
     gezien = []
 
     async def geldig():
@@ -58,7 +68,8 @@ def verbinding(statussen):
     c.session = NS(async_ensure_token_valid=geldig, token={"access_token": "x"})
     c._http = NS(post=lambda *a, **k: (gezien.append(k), Resp(statussen.pop(0)))[1])
     c.server, c.version, c.hass = "http://server", "0.3.3", None
-    c.samsung = NS(report=lambda: None)
+    # every manager `_poll_once` and `async_run` ask; a new one in api.py belongs here (eufy was missing since 0.4.0)
+    c.samsung, c.eufy, c.calex, c.adres = beheerder(), beheerder(), beheerder(), beheerder()
 
     async def niets():
         return []
@@ -92,8 +103,6 @@ async def main():
     reauth, wachten = [], []
     c.hass = NS(bus=NS(async_listen=lambda *a: (lambda: None)))
     c.entry = NS(async_on_unload=lambda f: None, async_create_background_task=lambda h, coro, n: coro.close(), async_start_reauth=lambda h: reauth.append(1), entry_id="e")
-    c.samsung = NS(report=lambda: None, async_run=lambda: asyncio.sleep(0))
-    c.ontdekt = NS(report=c.ontdekt.report, listen=lambda: (lambda: None), cancel=lambda: None)
     c.switch_ready = asyncio.Event()
     c.switch_ready.set()
     c.remote_enabled, c._lezen, c._failing = True, False, False
