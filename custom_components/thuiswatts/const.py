@@ -14,6 +14,8 @@ PATH_TOKEN = "/api/assistent/ha/oauth/token"
 # The long poll and the answer after a command.
 PATH_OPHALEN = "/api/assistent/ha/ophalen"
 PATH_KLAAR = "/api/assistent/ha/klaar"
+# DIR-2351: "may this command still run?", asked right before running it (a command with "vraag")
+PATH_MAG = "/api/assistent/ha/mag"
 
 REPORT_VERSION = 3
 POLL_TIMEOUT = 40  # seconds; the server holds a request up to 25 s
@@ -55,6 +57,7 @@ MAX_ANDER = 500  # view-only items per report
 SERVICE_TIMEOUT = 10  # seconds for one light service call
 STATE_WAIT = 3  # seconds to wait for the light to reach the expected state
 KLAAR_TIMEOUT = 10  # seconds for the answer to the server
+MAG_TIMEOUT = 5  # seconds for "may this command still run?"
 
 # Commands: lights, a washing machine or dryer (machine.py), a media player (media.py, DIR-2082), and from 0.3.0 any
 # controllable device through the table in bediening.py (which adds siren and update to the never-domains). The

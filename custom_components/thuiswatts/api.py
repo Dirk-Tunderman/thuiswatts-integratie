@@ -70,6 +70,7 @@ from .const import (
     ENERGY_UNITS,
     IDLE_CHECK,
     KLAAR_TIMEOUT,
+    MAG_TIMEOUT,
     MAX_ANDER,
     MAX_APPARATEN,
     MAX_COMMANDS,
@@ -78,6 +79,7 @@ from .const import (
     OTHER_SENSOR_DEVICE_CLASSES,
     OTHER_SENSOR_UNITS,
     PATH_KLAAR,
+    PATH_MAG,
     PATH_OPHALEN,
     POLL_TIMEOUT,
     PUSH_DELAY,
@@ -981,6 +983,9 @@ class Connection:
         entity_id = command.get("entity_id")
         service = command.get("service")
 
+        if command.get("vraag") and not await self._nog_geldig(command_id):
+            return
+
         option = command.get("optie")
         if command.get("type") == COMMAND_BEDIEN:
             await self._execute_bedien(command_id, entity_id, service, command.get("data", {}))
@@ -1069,6 +1074,28 @@ class Connection:
             state.attributes.get("brightness") if state else None,
             refused=failed,
         )
+
+    async def _nog_geldig(self, command_id: str) -> bool:
+        """May this command still run? The server knows its age; this house cannot (DIR-2351).
+
+        A command that was fetched just before the machine slept is read after it wakes, maybe hours later, and in a
+        paused virtual machine no clock here has moved. So ask the server right before running. No yes, no action:
+        also when the server cannot be reached.
+        """
+        try:
+            async with self._http.post(
+                f"{self.server}{PATH_MAG}",
+                json={"id": command_id},
+                headers=self._headers(),
+                timeout=ClientTimeout(total=MAG_TIMEOUT),
+            ) as resp:
+                if resp.status == 200 and (await resp.json(content_type=None)).get("mag") is True:
+                    return True
+        except (ClientError, TimeoutError, ValueError, AttributeError) as err:
+            _LOGGER.warning("Thuiswatts command %s not run: could not ask if it still counts (%s)", command_id, type(err).__name__)
+            return False
+        _LOGGER.warning("Thuiswatts command %s not run: it no longer counts", command_id)
+        return False
 
     async def _execute_aanzetten(self, command_id: str, entity_id: Any) -> None:
         """Enable a switched-off sensor (DIR-2078) on a member's tap; HA reloads its entry by itself."""
