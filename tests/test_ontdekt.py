@@ -28,6 +28,8 @@ assert ontdekt.soort_van(form("pair", probatio.Schema({probatio.Required("pairin
 assert ontdekt.soort_van(form("confirm", probatio.Schema({probatio.Optional("allow_unreachable", default=False): bool}))) == ("bevestig", None)
 assert ontdekt.soort_van(form("confirm", probatio.Schema({probatio.Required("host", default="192.168.1.2"): str}))) == ("bevestig", None)
 # an address, a password, a key: left to the installer
+# an empty default is still a question (SolarEdge's cloud: site id and API key), never a bare yes (DIR-2442)
+assert ontdekt.soort_van(form("user", probatio.Schema({probatio.Required("name", default="SolarEdge"): str, probatio.Required("site_id", default=""): str}))) == ("samen", None)
 assert ontdekt.soort_van(form("user", probatio.Schema({probatio.Required("host"): str}))) == ("samen", None)
 assert ontdekt.soort_van(form("auth", probatio.Schema({probatio.Required("username"): str, probatio.Required("password"): str}))) == ("samen", None)
 assert ontdekt.soort_van(form("encryption_key", probatio.Schema({probatio.Required("noise_psk"): str}))) == ("samen", None)

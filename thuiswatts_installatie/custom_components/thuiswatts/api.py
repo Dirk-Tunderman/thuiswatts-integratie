@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import hashlib
 import json
 import re
 import time
@@ -462,7 +463,11 @@ def build_report(
     def apparaat(device: Any) -> dict[str, Any]:
         config_id = _config_entry_of(device)
         config = hass.config_entries.async_get_entry(config_id) if config_id else None
+        # which address a device of its own was set up with, as a print that cannot be read back (DIR-2442): a change shows
+        data = getattr(config, "data", None) or {}
+        adres = data.get("host") or data.get("ip_address") if not getattr(device, "via_device_id", None) else None
         return {
+            **({"ad": hashlib.sha256(f"{device.id} {adres}".encode()).hexdigest()[:10]} if isinstance(adres, str) else {}),
             "d": device.id,
             "n": _text(device.name_by_user or device.name),
             "f": _text(device.manufacturer),
